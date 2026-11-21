@@ -1,0 +1,53 @@
+{
+  "media": [
+    {
+      "kind": "captions",
+      "type": "application/ttml+xml;codecs=etd2|im1t",
+      "encoding": "",
+      "expires": "2099-01-01T00:00:00Z",
+      "connection": [
+        {
+          "protocol": "http",
+          "transferFormat": "dash",
+          "priority": "10",
+          "href": "http://media.example.invalid/captions/$Number$.m4s"
+        },
+        {
+          "protocol": "https",
+          "transferFormat": "dash",
+          "priority": "10",
+          "href": "https://media.example.invalid/captions/$Number$.m4s"
+        }
+      ]
+    },
+    {
+      "kind": "video",
+      "type": "video/mp4",
+      "encoding": "h264",
+      "bitrate": "3000",
+      "width": "1280",
+      "height": "720",
+      "expires": "2099-01-01T00:00:00Z",
+      "connection": [
+        {
+          "protocol": "https",
+          "transferFormat": "hls",
+          "priority": "10",
+          "href": "https://media.example.invalid/master.m3u8"
+        },
+        {
+          "protocol": "http",
+          "transferFormat": "dash",
+          "priority": "10",
+          "href": "http://media.example.invalid/manifest.mpd"
+        },
+        {
+          "protocol": "https",
+          "transferFormat": "dash",
+          "priority": "10",
+          "href": "https://media.example.invalid/manifest.mpd"
+        }
+      ]
+    }
+  ]
+}

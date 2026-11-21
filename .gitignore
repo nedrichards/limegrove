@@ -1,0 +1,12 @@
+__pycache__/
+.ruff_cache/
+.flatpak-builder/
+build/
+_build/
+repo/
+dist/
+*.flatpak
+*.pem
+*.key
+*.p12
+*.pfx

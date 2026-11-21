@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mediaSelection xmlns="http://bbc.co.uk/2008/mp/mediaselection">
+  <media kind="video" type="video/mp4" encoding="h264" bitrate="8490" width="1920" height="1080" expires="2099-01-01T00:00:00Z">
+    <connection protocol="http" transferFormat="hls" priority="10" href="http://media.example.invalid/master.m3u8" authExpires="2090-01-01T00:00:00Z" />
+    <connection protocol="https" transferFormat="hls" priority="10" href="https://media.example.invalid/master.m3u8" authExpires="2090-01-01T00:00:00Z" />
+    <connection protocol="http" transferFormat="dash" priority="10" href="http://media.example.invalid/manifest.mpd" authExpires="2090-01-01T00:00:00Z" />
+    <connection protocol="https" transferFormat="dash" priority="10" href="https://media.example.invalid/manifest.mpd" authExpires="2090-01-01T00:00:00Z" />
+  </media>
+  <media kind="captions" type="application/ttaf+xml" encoding="" expires="2099-01-01T00:00:00Z">
+    <connection protocol="http" transferFormat="plain" priority="10" href="http://media.example.invalid/captions.ttml" authExpires="2090-01-01T00:00:00Z" />
+    <connection protocol="https" transferFormat="plain" priority="10" href="https://media.example.invalid/captions.ttml" authExpires="2090-01-01T00:00:00Z" />
+  </media>
+</mediaSelection>

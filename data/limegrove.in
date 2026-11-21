@@ -1,0 +1,3 @@
+#!/bin/sh
+cd '@APP_DATA@' || exit 1
+exec '@PYTHON@' -m limegrove "$@"

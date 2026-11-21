@@ -1,0 +1,365 @@
+{
+  "episode": {
+    "episodes": [
+      {
+        "id": "p0f0tcfq",
+        "type": "episode_large",
+        "title": "Wild Isles",
+        "subtitle": "Series 1: 1. Our Precious Isles",
+        "status": "available",
+        "tleo_id": "p0f0t5dp",
+        "slice_id": "p0f0t5dp-structural-1-p0f0t893",
+        "numeric_tleo_position": 2,
+        "requires_sign_in": true,
+        "requires_tv_licence": true,
+        "synopses": {
+          "small": "Example of a natural history episode."
+        },
+        "images": {
+          "standard": "https://ichef.bbci.co.uk/images/ic/{recipe}/example.jpg"
+        },
+        "versions": [
+          {
+            "id": "p0fjpd2b",
+            "kind": "editorial",
+            "hd": true,
+            "uhd": true,
+            "hdr": false,
+            "duration": {
+              "text": "57 mins",
+              "value": "PT57M16.040S"
+            },
+            "availability": {
+              "start": "2000-01-01T00:00:00Z",
+              "end": "2099-01-01T00:00:00Z"
+            }
+          },
+          {
+            "id": "p0jmy94r",
+            "kind": "audio-described",
+            "hd": false,
+            "uhd": false,
+            "hdr": false,
+            "duration": {
+              "text": "57 mins",
+              "value": "PT57M16.040S"
+            },
+            "availability": {
+              "start": "2000-01-01T00:00:00Z",
+              "end": "2099-01-01T00:00:00Z"
+            }
+          },
+          {
+            "id": "p0fjpdwm",
+            "kind": "signed",
+            "hd": true,
+            "uhd": false,
+            "hdr": false,
+            "duration": {
+              "text": "57 mins",
+              "value": "PT57M16.040S"
+            },
+            "availability": {
+              "start": "2000-01-01T00:00:00Z",
+              "end": "2099-01-01T00:00:00Z"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "series": {
+    "programme_episodes": {
+      "page": 1,
+      "per_page": 200,
+      "count": 2,
+      "elements": [
+        {
+          "id": "p0fd45w7",
+          "type": "episode_large",
+          "title": "Wild Isles",
+          "subtitle": "Saving Our Wild Isles",
+          "status": "available",
+          "tleo_id": "p0f0t5dp",
+          "slice_id": "p0f0t5dp-structural-2-extras",
+          "numeric_tleo_position": 8,
+          "requires_sign_in": true,
+          "requires_tv_licence": true,
+          "synopses": {
+            "small": "Example of a natural history episode."
+          },
+          "images": {
+            "standard": "https://ichef.bbci.co.uk/images/ic/{recipe}/example.jpg"
+          },
+          "versions": [
+            {
+              "id": "p0fjpd2b",
+              "kind": "editorial",
+              "hd": true,
+              "uhd": true,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            },
+            {
+              "id": "p0jmy94r",
+              "kind": "audio-described",
+              "hd": false,
+              "uhd": false,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            },
+            {
+              "id": "p0fjpdwm",
+              "kind": "signed",
+              "hd": true,
+              "uhd": false,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            }
+          ]
+        },
+        {
+          "id": "p0f0tcfq",
+          "type": "episode_large",
+          "title": "Wild Isles",
+          "subtitle": "Series 1: 1. Our Precious Isles",
+          "status": "available",
+          "tleo_id": "p0f0t5dp",
+          "slice_id": "p0f0t5dp-structural-1-p0f0t893",
+          "numeric_tleo_position": 2,
+          "requires_sign_in": true,
+          "requires_tv_licence": true,
+          "synopses": {
+            "small": "Example of a natural history episode."
+          },
+          "images": {
+            "standard": "https://ichef.bbci.co.uk/images/ic/{recipe}/example.jpg"
+          },
+          "versions": [
+            {
+              "id": "p0fjpd2b",
+              "kind": "editorial",
+              "hd": true,
+              "uhd": true,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            },
+            {
+              "id": "p0jmy94r",
+              "kind": "audio-described",
+              "hd": false,
+              "uhd": false,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            },
+            {
+              "id": "p0fjpdwm",
+              "kind": "signed",
+              "hd": true,
+              "uhd": false,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            }
+          ]
+        }
+      ],
+      "programme": {
+        "id": "p0f0t5dp",
+        "type": "programme",
+        "title": "Wild Isles",
+        "status": "available",
+        "synopses": {
+          "small": "An example programme."
+        }
+      }
+    }
+  },
+  "single": {
+    "version": "1.0",
+    "schema": "/ibl/v1/schema/ibl.json",
+    "programme_episodes": {
+      "page": 1,
+      "per_page": 200,
+      "count": 0,
+      "elements": [],
+      "programme": null
+    }
+  },
+  "search": {
+    "new_search": {
+      "query": "wild isles",
+      "results": [
+        {
+          "id": "p0f0t5dp",
+          "type": "programme",
+          "title": "Wild Isles",
+          "status": "available",
+          "synopses": {
+            "small": "An example programme."
+          }
+        },
+        {
+          "id": "p0f0tcfq",
+          "type": "episode_large",
+          "title": "Wild Isles",
+          "subtitle": "Series 1: 1. Our Precious Isles",
+          "status": "available",
+          "tleo_id": "p0f0t5dp",
+          "slice_id": "p0f0t5dp-structural-1-p0f0t893",
+          "numeric_tleo_position": 2,
+          "requires_sign_in": true,
+          "requires_tv_licence": true,
+          "synopses": {
+            "small": "Example of a natural history episode."
+          },
+          "images": {
+            "standard": "https://ichef.bbci.co.uk/images/ic/{recipe}/example.jpg"
+          },
+          "versions": [
+            {
+              "id": "p0fjpd2b",
+              "kind": "editorial",
+              "hd": true,
+              "uhd": true,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            },
+            {
+              "id": "p0jmy94r",
+              "kind": "audio-described",
+              "hd": false,
+              "uhd": false,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            },
+            {
+              "id": "p0fjpdwm",
+              "kind": "signed",
+              "hd": true,
+              "uhd": false,
+              "hdr": false,
+              "duration": {
+                "text": "57 mins",
+                "value": "PT57M16.040S"
+              },
+              "availability": {
+                "start": "2000-01-01T00:00:00Z",
+                "end": "2099-01-01T00:00:00Z"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "category": {
+    "category_programmes": {
+      "page": 1,
+      "per_page": 30,
+      "count": 1,
+      "elements": [
+        {
+          "id": "p0f0t5dp",
+          "type": "programme",
+          "title": "Wild Isles",
+          "status": "available",
+          "synopses": {
+            "small": "An example programme."
+          }
+        }
+      ]
+    }
+  },
+  "categories": {
+    "categories": [
+      {
+        "id": "drama-and-soaps",
+        "title": "Drama & Soaps",
+        "type": "category",
+        "kind": "genre"
+      },
+      {
+        "id": "films",
+        "title": "Films",
+        "type": "category",
+        "kind": "genre"
+      }
+    ]
+  },
+  "channels": {
+    "channels": [
+      {
+        "id": "bbc_one_london",
+        "type": "channel",
+        "title": "BBC One",
+        "has_schedule": true,
+        "master_brand_id": "bbc_one",
+        "master_brand_title": "BBC One"
+      },
+      {
+        "id": "bbc_radio_one",
+        "type": "channel",
+        "title": "BBC Radio 1",
+        "has_schedule": false,
+        "master_brand_id": "bbc_radio_one",
+        "master_brand_title": "BBC Radio 1"
+      }
+    ]
+  }
+}

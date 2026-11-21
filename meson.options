@@ -1,0 +1,1 @@
+option('vulkan_sdr', type: 'feature', value: 'auto', description: 'Build the Vulkan HLG to SDR filter')

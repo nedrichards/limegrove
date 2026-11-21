@@ -1,0 +1,1283 @@
+"""Exercise GTK navigation and accessible controls with a local catalogue fixture."""
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, call, patch
+
+from limegrove.bbc import (
+    BBCError,
+    Category,
+    LiveChannel,
+    Playback,
+    Programme,
+    SkipSegment,
+    Stream,
+    UHDFallback,
+    Version,
+)
+from limegrove.identity_store import UHDIdentityStore
+from limegrove.storage import State
+
+
+class FixtureBBC:
+    episode = Programme(
+        "m0123456",
+        "Ocean Fixture",
+        "The description of the episode.",
+        subtitle="1. Over the Ocean",
+        uhd=True,
+        parent_pid="m0654321",
+        versions=(Version("m0222222", "original"), Version("m0333333", "audio-described")),
+    )
+
+    def __init__(self):
+        self.searches = []
+        self.uhd_identity_configured = False
+
+    def set_imported_uhd_selector(self, selector):
+        self.uhd_identity_configured = selector is not None
+
+    def featured(self):
+        return (self.episode,)
+
+    def uhd(self):
+        return (self.episode,)
+
+    def fetch_artwork(self, _item):
+        return None
+
+    def categories(self):
+        return (Category("documentaries", "Documentaries"),)
+
+    def collections(self):
+        return (Category("nature", "Nature"),)
+
+    def category_page(self, _category, _page=1):
+        return (self.episode,), None
+
+    def collection(self, _collection):
+        return (self.episode,)
+
+    def search(self, query):
+        self.searches.append(query)
+        if query == "unavailable":
+            raise BBCError("The fixture is unavailable.")
+        return (self.episode,) if query.casefold() == "ocean" else ()
+
+    def programme(self, reference):
+        return self.episode
+
+    def episodes(self, _pid):
+        return (self.episode,)
+
+    def resolve(self, _pid, *, version_pid=None):
+        return Playback(
+            self.episode.versions,
+            tuple(
+                Stream(f"https://stream.example.invalid/{name}", "hls")
+                for name in ("first", "second", "third")
+            ),
+        )
+
+    def resolve_after_uhd_failure(self, pid, *, version_pid):
+        return replace(
+            self.resolve(pid, version_pid=version_pid), uhd_fallback=UHDFallback.PLAYBACK_FAILED
+        )
+
+    def live_channels(self):
+        return (LiveChannel("bbc_one_london", "BBC One"),)
+
+    def live_specials(self):
+        return (LiveChannel("red_button_one", "Red Button One", "Special Event"),)
+
+
+def descendants(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from descendants(child)
+        child = child.get_next_sibling()
+
+
+@unittest.skipUnless(os.environ.get("LIMEGROVE_UI_TESTS") == "1", "requires GTK")
+class GTKTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from gi.repository import Gio, GLib
+
+        from limegrove.ui import Adw, Gtk, Limegrove
+
+        cls.Adw, cls.Gtk, cls.GLib, cls.Gio = Adw, Gtk, GLib, Gio
+        cls.app_type = Limegrove
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        state = State(Path(directory.name) / "state.sqlite3")
+        self.client = FixtureBBC()
+        self.identity_store = Mock(spec=UHDIdentityStore)
+        self.identity_store.load.return_value = None
+        self.identity_store.clear.return_value = None
+        self.app = self.app_type(lambda: self.client, lambda: state, lambda: self.identity_store)
+        self.app.set_application_id(f"com.nedrichards.Limegrove.{self._testMethodName}")
+        self.app.set_flags(self.Gio.ApplicationFlags.NON_UNIQUE)
+        self.assertTrue(self.app.register(None))
+        self.app.activate()
+        self.window = self.app.get_active_window()
+
+        def close_window():
+            self.window.on_close()
+            self.window.destroy()
+
+        self.addCleanup(close_window)
+
+    def wait_for(self, condition):
+        context = self.GLib.MainContext.default()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            while context.pending():
+                context.iteration(False)
+            if condition():
+                return
+            time.sleep(0.01)
+        self.fail("GTK did not reach the expected state")
+
+    def widgets(self, node=None):
+        return descendants(node or self.window.navigation.get_visible_page())
+
+    def has_label(self, text, node=None):
+        return any(
+            isinstance(widget, self.Gtk.Label) and widget.get_label() == text
+            for widget in self.widgets(node)
+        )
+
+    def key_controller(self, widget):
+        controllers = widget.observe_controllers()
+        return next(
+            item
+            for i in range(controllers.get_n_items())
+            if isinstance(item := controllers.get_item(i), self.Gtk.EventControllerKey)
+        )
+
+    def test_discovery_detail_artwork_layout_and_special_stream(self):
+        self.wait_for(lambda: self.has_label(self.client.episode.title))
+        featured = next(
+            item
+            for item in self.widgets()
+            if isinstance(item, self.Gtk.Label) and item.get_label() == "Featured"
+        )
+        self.assertEqual(featured.get_accessible_role(), self.Gtk.AccessibleRole.HEADING)
+        frame = next(item for item in self.widgets() if isinstance(item, self.Gtk.AspectFrame))
+        self.assertGreater(frame.get_size_request().height, 0)
+        self.window.open_programme(self.client.episode)
+        self.wait_for(lambda: self.has_label("The description of the episode."))
+        self.assertTrue(self.has_label("1. Over the Ocean"))
+        self.assertTrue(
+            any(
+                isinstance(widget, self.Gtk.MenuButton)
+                and widget.get_tooltip_text() == "Choose Episode Version"
+                for widget in self.widgets()
+            )
+        )
+        self.window.navigation.pop()
+        self.window.stack.set_visible_child_name("live")
+        self.wait_for(lambda: self.has_label("Red Button One"))
+        self.assertTrue(self.has_label("Special Event"))
+
+    def test_compact_home_appends_catalogue_cards_on_scroll(self):
+        self.wait_for(lambda: self.has_label(self.client.episode.title))
+        self.window.set_default_size(480, 600)
+        self.wait_for(lambda: self.window.compact_layout and self.window.get_width() == 480)
+        self.window.render_home(
+            tuple(replace(self.client.episode, pid=f"m{index:07d}") for index in range(60))
+        )
+        grid = next(widget for widget in self.widgets() if isinstance(widget, self.Gtk.FlowBox))
+        self.wait_for(grid.get_mapped)
+        self.assertEqual(grid.get_min_children_per_line(), 1)
+        self.assertIsNotNone(grid.get_child_at_index(23))
+        self.assertIsNone(grid.get_child_at_index(24))
+
+        adjustment = grid.get_ancestor(self.Gtk.ScrolledWindow).get_vadjustment()
+        self.wait_for(lambda: adjustment.get_upper() > adjustment.get_page_size())
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+        self.wait_for(lambda: grid.get_child_at_index(24) is not None)
+        self.window.show_player()
+        self.wait_for(self.window.player.fullscreen_button.get_mapped)
+        self.assertEqual(self.window.get_width(), 480)
+
+    def test_catalogue_focus_lands_on_named_card_buttons(self):
+        self.wait_for(lambda: self.has_label(self.client.episode.title))
+        first = self.client.episode
+        second = replace(first, pid="m0777777", subtitle="2. Under the Ocean")
+        self.window.render_home((first, second))
+        grid = next(widget for widget in self.widgets() if isinstance(widget, self.Gtk.FlowBox))
+        self.wait_for(lambda: grid.get_mapped() and grid.get_width() > 0)
+        first_card = grid.get_child_at_index(0).get_child()
+        second_card = grid.get_child_at_index(1).get_child()
+        self.assertTrue(grid.child_focus(self.Gtk.DirectionType.TAB_FORWARD))
+        self.assertIs(self.window.get_focus(), first_card)
+        self.assertTrue(
+            self.Gtk.test_accessible_has_property(first_card, self.Gtk.AccessibleProperty.LABEL)
+        )
+        self.assertEqual(first_card.get_accessible_role(), self.Gtk.AccessibleRole.BUTTON)
+        self.assertEqual(
+            first_card.get_child().get_accessible_role(), self.Gtk.AccessibleRole.PRESENTATION
+        )
+        self.assertTrue(grid.child_focus(self.Gtk.DirectionType.TAB_FORWARD))
+        self.assertIs(self.window.get_focus(), second_card)
+
+        grid.emit("move-cursor", self.Gtk.MovementStep.VISUAL_POSITIONS, -1, False, False)
+        self.assertIs(self.window.get_focus(), first_card)
+        self.assertTrue(first_card.activate())
+        self.wait_for(lambda: self.has_label("The description of the episode."))
+
+    def test_category_page_retries_with_load_more_after_an_automatic_fetch_fails(self):
+        self.window.set_default_size(480, 600)
+        self.wait_for(lambda: self.window.compact_layout and self.window.get_width() == 480)
+        requests = []
+        items = tuple(replace(self.client.episode, pid=f"m{index:07d}") for index in range(25))
+
+        def fetch(_category_id, page=1):
+            requests.append(page)
+            if page == 1:
+                return items[:24], 2
+            if requests.count(2) == 1:
+                raise BBCError("Temporary failure.")
+            return items[24:], None
+
+        self.window.open_collection(fetch, Category("fixture", "Fixture"), paged=True)
+        self.wait_for(
+            lambda: any(isinstance(widget, self.Gtk.FlowBox) for widget in self.widgets())
+        )
+        page = self.window.navigation.get_visible_page()
+        grid = next(widget for widget in self.widgets() if isinstance(widget, self.Gtk.FlowBox))
+        more = next(
+            widget
+            for widget in self.widgets()
+            if isinstance(widget, self.Gtk.Button) and widget.get_label() == "Load More"
+        )
+        self.assertFalse(more.get_visible())
+        adjustment = grid.get_ancestor(self.Gtk.ScrolledWindow).get_vadjustment()
+        self.wait_for(lambda: adjustment.get_upper() > adjustment.get_page_size())
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+        self.wait_for(more.get_visible)
+        self.assertEqual(requests, [1, 2])
+        self.assertIsNone(grid.get_child_at_index(24))
+
+        more.emit("clicked")
+        self.wait_for(lambda: grid.get_child_at_index(24) is not None and not more.get_visible())
+        self.assertEqual(requests, [1, 2, 2])
+        self.assertIsNone(grid.get_child_at_index(25))
+        self.assertIs(self.window.navigation.get_visible_page(), page)
+
+    def test_uhd_cards_fetch_artwork_for_listings_without_an_image_url(self):
+        programme = Programme("m0444444", "UHD Fixture", kind="programme", uhd=True)
+        from gi.repository import GdkPixbuf
+
+        image = b"fixture image"
+        pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 1, 1)
+        pixbuf.fill(0x748F87FF)
+        # The private display session in CI has no Glycin loader portal.
+        with (
+            patch.object(self.client, "uhd", return_value=(programme,)),
+            patch.object(self.client, "fetch_artwork", return_value=image) as fetch,
+            patch.object(GdkPixbuf.Pixbuf, "new_from_stream", return_value=pixbuf) as decode,
+        ):
+            self.window.stack.set_visible_child_name("uhd")
+            self.wait_for(lambda: self.has_label("UHD Fixture"))
+            self.wait_for(lambda: any(call.args == (programme,) for call in fetch.call_args_list))
+            self.wait_for(
+                lambda: any(
+                    isinstance(widget, self.Gtk.Picture) and widget.get_paintable() is not None
+                    for widget in self.widgets(self.window.bodies["uhd"])
+                )
+            )
+            fetch.assert_any_call(programme)
+            decode.assert_called()
+
+    def test_search_direct_link_empty_and_error(self):
+        self.window.open_search()
+        search = next(
+            widget for widget in self.widgets() if isinstance(widget, self.Gtk.SearchEntry)
+        )
+        for query, expected in (
+            ("Ocean", "Ocean Fixture"),
+            ("none", "No Results"),
+            ("unavailable", "Search Unavailable"),
+        ):
+            search.set_text(query)
+            search.emit("activate")
+            self.wait_for(lambda expected=expected: self.has_label(expected))
+        link = "https://www.bbc.co.uk/iplayer/episode/m0123456/ocean-fixture"
+        search.set_text(link)
+        search.emit("activate")
+        self.wait_for(lambda: self.has_label("Ocean Fixture"))
+        self.assertNotIn(link, self.client.searches)
+
+    def test_browse_search_and_category_navigation(self):
+        self.window.stack.set_visible_child_name("browse")
+        browse = self.window.bodies["browse"]
+        self.wait_for(lambda: self.has_label("Documentaries", browse) and browse.get_mapped())
+        self.window.open_search()
+        self.assertIs(self.window.navigation.get_visible_page(), self.window.root_page)
+        search = self.window.browse_search
+        search.set_text("Ocean")
+        results = browse.get_parent().get_child_by_name("results")
+        self.wait_for(lambda: self.has_label(self.client.episode.title, results))
+        card = next(
+            widget for widget in self.widgets(results) if isinstance(widget, self.Gtk.Button)
+        )
+        card.emit("clicked")
+        self.wait_for(lambda: self.has_label(self.client.episode.synopsis))
+        self.window.navigation.pop()
+        self.assertEqual(search.get_text(), "Ocean")
+        self.assertTrue(self.has_label(self.client.episode.title, results))
+        search.emit("stop-search")
+        self.assertEqual(search.get_text(), "")
+        self.assertIs(browse.get_parent().get_visible_child(), browse)
+        category = next(
+            widget
+            for widget in self.widgets(browse)
+            if isinstance(widget, self.Gtk.Button) and self.has_label("Documentaries", widget)
+        )
+        category.emit("clicked")
+        self.wait_for(lambda: self.has_label(self.client.episode.title))
+
+    def test_programme_primary_action_and_episode_quick_play(self):
+        first = self.client.episode
+        second = replace(first, pid="m0123457", subtitle="2. Under the Ocean")
+        episodes = (first, second)
+        programme = Programme(first.parent_pid, first.title, kind="programme")
+        self.window.state.record_progress(second.pid, second.title, 42, 120)
+        with (
+            patch.object(self.client, "programme", return_value=programme),
+            patch.object(self.client, "episodes", return_value=episodes),
+            patch.object(self.window, "play_episode") as play,
+        ):
+            self.window.open_programme(programme)
+            self.wait_for(lambda: self.has_label("Resume"))
+            primary = next(
+                widget
+                for widget in self.widgets()
+                if isinstance(widget, self.Gtk.Button) and widget.has_css_class("suggested-action")
+            )
+            primary.emit("clicked")
+            play.assert_called_once_with(second, episodes)
+            quick_play = next(
+                widget
+                for widget in self.widgets()
+                if widget.get_tooltip_text() == f"Play {first.subtitle}"
+            )
+            quick_play.emit("clicked")
+            self.assertEqual(play.call_args, call(first, episodes))
+
+    def test_player_navigation_controls_and_theme(self):
+        from gi.repository import Gdk
+
+        from limegrove.playback import PlaybackStatus
+
+        player = self.window.player
+        player.prepare(self.client.episode.title, self.client.episode, ())
+        self.window.show_player()
+        self.window.open_search()
+        self.window.show_player()
+        self.assertEqual(self.window.navigation.get_visible_page(), player.page)
+        player.active = True
+        player.update(
+            PlaybackStatus(
+                width=1920,
+                height=1080,
+                duration=120.0,
+                position=10.0,
+                paused=True,
+                codec="video/x-h264",
+                fps=25,
+            )
+        )
+        self.assertTrue(player.pause_button.get_sensitive())
+        self.assertTrue(player.timeline.get_sensitive())
+        self.assertIn("1920×1080", player.quality.get_label())
+        self.assertTrue(
+            self.Gtk.test_accessible_has_property(
+                player.timeline, self.Gtk.AccessibleProperty.VALUE_TEXT
+            )
+        )
+        for control in (
+            player.volume_button.get_first_child(),
+            player.volume_button.get_plus_button(),
+            player.volume_button.get_minus_button(),
+        ):
+            self.assertTrue(
+                self.Gtk.test_accessible_has_property(control, self.Gtk.AccessibleProperty.LABEL)
+            )
+        self.wait_for(player.video.get_mapped)
+        self.assertTrue(player.video.grab_focus())
+        keys = self.key_controller(player.video)
+        with (
+            patch.object(player.engine, "resume") as resume,
+            patch.object(player.engine, "seek") as seek,
+        ):
+            self.assertTrue(keys.emit("key-pressed", Gdk.KEY_space, 0, Gdk.ModifierType(0)))
+            resume.assert_called_once_with()
+            self.assertTrue(keys.emit("key-pressed", Gdk.KEY_Right, 0, Gdk.ModifierType(0)))
+            seek.assert_called_once_with(20)
+            self.assertFalse(keys.emit("key-pressed", Gdk.KEY_Left, 0, Gdk.ModifierType.ALT_MASK))
+            seek.assert_called_once_with(20)
+            self.assertTrue(player.pause_button.grab_focus())
+            self.assertFalse(keys.emit("key-pressed", Gdk.KEY_space, 0, Gdk.ModifierType(0)))
+            resume.assert_called_once_with()
+
+        styles = self.Adw.StyleManager.get_default()
+        self.addCleanup(styles.set_color_scheme, styles.get_color_scheme())
+        styles.set_color_scheme(self.Adw.ColorScheme.FORCE_DARK)
+        self.assertTrue(styles.get_dark())
+        styles.set_color_scheme(self.Adw.ColorScheme.FORCE_LIGHT)
+        self.assertFalse(styles.get_dark())
+        self.window.shortcuts()
+        self.assertIsInstance(self.window.get_visible_dialog(), self.Adw.ShortcutsDialog)
+
+    def test_compact_player_shows_feature_length_time_and_received_hdr(self):
+        from limegrove.playback import PlaybackStatus
+
+        self.window.set_default_size(360, 600)
+        self.wait_for(lambda: self.window.compact_layout and self.window.get_width() == 360)
+        player = self.window.player
+        player.prepare(self.client.episode.title, self.client.episode, ())
+        self.window.show_player()
+        player.active = True
+        player.update(
+            PlaybackStatus(
+                width=3840,
+                height=2160,
+                duration=6485,
+                position=3908,
+                paused=True,
+                codec="video/x-h265",
+                profile="main-10",
+                bit_depth=10,
+                transfer="arib-std-b67",
+                primaries="bt2020",
+                fps=25,
+                decoder="vah265dec",
+                dropped=2,
+            )
+        )
+        self.wait_for(lambda: player.time_label.get_mapped() and player.quality.get_width() > 0)
+        self.assertEqual(self.window.get_width(), 360)
+        self.assertEqual(player.time_label.get_label(), "1:05:08 / 1:48:05")
+        valid, clock = player.time_label.compute_bounds(self.window)
+        self.assertTrue(valid)
+        self.assertLessEqual(clock.get_x() + clock.get_width(), self.window.get_width())
+        self.assertFalse(player.time_label.get_layout().is_ellipsized())
+        self.assertFalse(player.quality.get_layout().is_ellipsized())
+        self.assertIn("HLG received", player.quality.get_label())
+        self.assertIn("2 frames dropped at sink", player.quality.get_label())
+        self.assertIn("vah265dec", player.quality.get_tooltip_text())
+
+    def test_fullscreen_escape_is_available_from_the_player_controls(self):
+        from gi.repository import Gdk
+
+        player = self.window.player
+        self.window.show_player()
+        self.wait_for(player.fullscreen_button.get_mapped)
+        self.assertTrue(player.fullscreen_button.grab_focus())
+        controller = self.key_controller(player.page)
+        with (
+            patch.object(self.window, "is_fullscreen", return_value=True),
+            patch.object(self.window, "unfullscreen") as unfullscreen,
+        ):
+            player.fullscreen_changed()
+            self.assertFalse(self.window.navigation.get_pop_on_escape())
+            self.assertFalse(
+                controller.emit("key-pressed", Gdk.KEY_Escape, 0, Gdk.ModifierType.CONTROL_MASK)
+            )
+            unfullscreen.assert_not_called()
+            self.assertTrue(controller.emit("key-pressed", Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
+            unfullscreen.assert_called_once_with()
+
+        player.fullscreen_changed()
+        self.assertTrue(self.window.navigation.get_pop_on_escape())
+        self.assertFalse(controller.emit("key-pressed", Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
+
+    def test_video_diagnostics_copy_reports_rendered_format_and_omits_private_fields(self):
+        from limegrove.manifests import parse_manifest
+        from limegrove.playback import PlaybackStatus, VideoDelivery
+        from limegrove.player_view import WindowPresentationSample
+
+        player = self.window.player
+        item = replace(self.client.episode, image_url="https://cdn.invalid/?signed=fixture-secret")
+        player.prepare("Title containing fixture-secret", item, ())
+        self.window.show_player()
+        stream = Stream(
+            "https://example.invalid/?private=fixture-secret", "dash", version_pid="m0222222"
+        )
+        with patch.object(player.engine, "play"):
+            player.play_streams(
+                Playback((), (stream,), uhd_fallback=UHDFallback.MANIFEST_UNVERIFIED),
+                None,
+                0,
+                None,
+            )
+        button = player.copy_diagnostics_button
+        manifest = parse_manifest(
+            """<MPD><BaseURL>https://cdn.invalid/?signed=fixture-secret</BaseURL><Period>
+            <AdaptationSet mimeType="video/mp4" frameRate="50">
+              <EssentialProperty schemeIdUri="urn:mpeg:mpegB:cicp:ColourPrimaries" value="9"/>
+              <SupplementalProperty schemeIdUri="urn:mpeg:mpegB:cicp:TransferCharacteristics"
+                                    value="18"/>
+              <Representation width="1280" height="720" codecs="hvc1.2.4.L93" />
+              <Representation id="fixture-secret" width="3840" height="2160"
+                              codecs="hvc1.2.4.L153.deadbeef" />
+            </AdaptationSet></Period></MPD>"""
+        )
+        status = PlaybackStatus(
+            width=3840,
+            height=2160,
+            codec="video/x-h265",
+            profile="main-10",
+            bit_depth=10,
+            fps=50,
+            transfer="arib-std-b67",
+            primaries="bt2020",
+            decoder="vah265dec",
+            dropped=2,
+            tone_mapped=True,
+            decoded_memory="DMABuf",
+            sink_memory="DMABuf",
+            sink_format="AB24:0x0000000000000000",
+            dash_manifest=manifest,
+            dash_initialization={
+                "width": 3840,
+                "height": 2160,
+                "profile": "HEVC Main 10",
+                "bit_depth": 10,
+                "color_primaries": None,
+                "transfer": None,
+                "protection_signalled": False,
+            },
+            dash_fragment_protection=True,
+        )
+        with patch.object(player, "inhibit"), patch.object(self.window, "toast") as toast:
+            player.update(status)
+            self.assertFalse(button.get_sensitive())
+            player.update(replace(status, rendered=3480, delivery=VideoDelivery(60.2, 3010, 1, 60)))
+            self.assertTrue(button.get_sensitive())
+            player.window_presentation.sample = WindowPresentationSample(58, 2610, 12)
+            button.emit("clicked")
+            toast.assert_called_once_with("Video diagnostics copied")
+        clipboard = button.get_clipboard()
+        reports = []
+        clipboard.read_text_async(
+            None, lambda owner, result: reports.append(owner.read_text_finish(result))
+        )
+        self.wait_for(lambda: len(reports) == 1)
+        renderer = self.Gtk.Native.get_renderer(self.window)
+        self.assertIsNotNone(renderer)
+        for phrase in (
+            item.pid,
+            "Version PID m0222222",
+            "Playback selection · Standard BBC selector",
+            "UHD fallback · Limegrove could not verify a clear 2160p HEVC manifest",
+            "3840×2160",
+            "main-10",
+            "HLG to SDR",
+            "50 fps",
+            "vah265dec",
+            "3480 frames rendered at sink",
+            "2 frames dropped at sink",
+            "Sample at this format 60.2 s · 3010 frames rendered · 1 dropped at sink · 50.0 frames/s at sink",
+            "Video timestamp advance at sink 60.0 s",
+            "GTK window updates (windowed) · 2610 in 58.0 s (45.0 updates/s) · 12 discarded",
+            "GTK input DMABuf · AB24:0x0000000000000000",
+            f"GTK renderer {renderer.__gtype__.name}",
+            "Initial DASH manifest · static · no ContentProtection declaration",
+            "Highest listed video · 3840×2160 · HEVC Main 10 · BT.2020 · HLG · 50 fps",
+            "First observed HEVC DASH initialization · 3840×2160 · HEVC Main 10 · 10-bit · no protection signal observed",
+            "First DASH fragment on HEVC input · protection signal observed",
+            "Physical display HDR mode unmeasured",
+        ):
+            self.assertIn(phrase, reports[0])
+        self.assertNotIn("fixture-secret", reports[0])
+        self.assertNotIn("deadbeef", reports[0])
+        player.stop()
+        self.assertIsNone(player.window_presentation.sample)
+        self.assertFalse(button.get_sensitive())
+
+    def test_window_presentation_counts_completed_feedback_and_resets_on_missing_history(self):
+        from limegrove.player_view import Gdk, WindowPresentation, WindowPresentationSample
+
+        if not hasattr(Gdk.FrameTimings, "get_result"):
+            self.skipTest("requires GTK 4.24 frame results")
+
+        counter = WindowPresentation()
+        clock = Mock()
+        clock.get_frame_counter.return_value = 10
+        clock.get_history_start.return_value = 6
+        layout = (1070, 680)
+        counter.update(clock, layout, 0)
+        self.assertIsNone(counter.sample)
+
+        def timing(result, *, complete=True):
+            return Mock(
+                **{
+                    "get_result.return_value": result,
+                    "get_complete.return_value": complete,
+                    "get_presentation_time.return_value": 100_000,
+                }
+            )
+
+        frames = {
+            11: timing(Gdk.FrameResult.PRESENTED),
+            12: timing(Gdk.FrameResult.EMPTY),
+            13: timing(Gdk.FrameResult.SKIPPED),
+            14: timing(Gdk.FrameResult.OUTSTANDING, complete=False),
+            15: timing(Gdk.FrameResult.DISCARDED),
+        }
+        clock.get_timings.side_effect = frames.get
+        clock.get_frame_counter.return_value = 15
+        counter.update(clock, layout, 2)
+        self.assertEqual(counter.sample, WindowPresentationSample(2, 1, 1))
+        frames[14] = timing(Gdk.FrameResult.PRESENTED)
+        counter.update(clock, layout, 2.4)
+        self.assertEqual(counter.sample, WindowPresentationSample(2.4, 2, 1))
+
+        clock.get_frame_counter.return_value = 20
+        clock.get_history_start.return_value = 19
+        counter.update(clock, layout, 3)
+        self.assertIsNone(counter.sample)
+        frames[21] = timing(Gdk.FrameResult.PRESENTED)
+        clock.get_frame_counter.return_value = 21
+        counter.update(clock, layout, 5)
+        self.assertEqual(counter.sample, WindowPresentationSample(2, 1, 0))
+
+        frames[22] = timing(Gdk.FrameResult.SUBMITTED)
+        clock.get_frame_counter.return_value = 22
+        counter.update(clock, layout, 6)
+        self.assertIsNone(counter.sample)
+        counter.update(clock, layout, 7)
+        frames[23] = timing(Gdk.FrameResult.PRESENTED)
+        clock.get_frame_counter.return_value = 23
+        counter.update(clock, layout, 9)
+        self.assertEqual(counter.sample, WindowPresentationSample(2, 1, 0))
+        counter.update(clock, (1920, 1080), 10)
+        self.assertIsNone(counter.sample)
+
+    def test_stop_playback_removes_player_from_back_history(self):
+        navigation = self.window.navigation
+        self.window.open_programme(self.client.episode)
+        self.wait_for(lambda: self.has_label("The description of the episode."))
+        details = navigation.get_visible_page()
+
+        self.window.show_player()
+        self.window.open_search()
+        search = navigation.get_visible_page()
+        self.assertIs(navigation.get_previous_page(search), self.window.player.page)
+
+        self.window.stop_playback()
+        self.assertIs(navigation.get_visible_page(), search)
+        self.assertIs(navigation.get_previous_page(search), details)
+        self.assertTrue(navigation.pop())
+        self.assertIs(navigation.get_visible_page(), details)
+        self.window.show_player()
+        self.assertIs(navigation.get_visible_page(), self.window.player.page)
+
+    def test_playback_releases_idle_inhibition_on_pause_stop_and_error(self):
+        from limegrove.playback import PlaybackStatus
+
+        player = self.window.player
+        player.prepare("Idle inhibition fixture", self.client.episode, ())
+        player.active = True
+        playing = PlaybackStatus(width=320, height=180, rendered=12)
+        with (
+            patch.object(self.app, "inhibit", side_effect=(11, 12, 13)) as inhibit,
+            patch.object(self.app, "uninhibit") as uninhibit,
+        ):
+            player.update(playing)
+            player.update(replace(playing, rendered=24))
+            inhibit.assert_called_once_with(
+                self.window, self.Gtk.ApplicationInhibitFlags.IDLE, "Playing video"
+            )
+            player.update(replace(playing, paused=True))
+            uninhibit.assert_called_once_with(11)
+
+            player.update(playing)
+            player.stop()
+            player.update(playing)
+            self.assertEqual(inhibit.call_count, 2)
+            self.assertEqual(uninhibit.call_args_list, [call(11), call(12)])
+
+            player.active = True
+            player.update(playing)
+            player.update(replace(playing, error="Playback stopped"))
+            self.assertEqual(uninhibit.call_args_list, [call(11), call(12), call(13)])
+
+    def test_episode_completion_advances_within_the_same_series(self):
+        self.window.playback_confirmed = True
+        player = self.window.player
+        current = replace(self.client.episode, series_id="m0100001")
+        other_series = replace(current, pid="m0200001", series_id="m0100002")
+        upcoming = replace(current, pid="m0200002")
+        after_upcoming = replace(current, pid="m0200003")
+        self.window.state.record_progress(current.pid, current.title, 42, 120)
+
+        with patch.object(player.engine, "play") as play, patch.object(player, "inhibit"):
+            self.window.play_episode(current, (current, other_series, upcoming, after_upcoming))
+            self.wait_for(lambda: play.call_count == 1)
+            self.assertEqual(play.call_args.kwargs["start"], 42)
+            player.finished(True)
+            self.wait_for(lambda: play.call_count == 2)
+            self.assertEqual(player.item.pid, upcoming.pid)
+            self.assertIsNone(self.window.state.progress(current.pid))
+
+            self.window.state.set_autoplay_next(False)
+            player.finished(True)
+            self.assertIs(self.window.navigation.get_visible_page(), self.window.root_page)
+            self.assertEqual(play.call_count, 2)
+
+    def test_completion_refreshes_continue_watching_when_home_is_already_visible(self):
+        from limegrove.playback import PlaybackStatus
+
+        self.wait_for(lambda: self.window.continue_body is not None)
+        player = self.window.player
+        episode = self.client.episode
+        self.window.state.record_progress(episode.pid, episode.title, 42, 120)
+        self.window.state.set_autoplay_next(False)
+        with patch.object(self.client, "featured", side_effect=BBCError("Catalogue unavailable")):
+            self.window.loaded.discard("home")
+            self.window.section_changed()
+            self.wait_for(lambda: self.has_label("Catalogue unavailable"))
+        player.prepare(episode.title, episode, ())
+        self.window.show_player()
+        player.active = True
+        with patch.object(player, "inhibit"):
+            player.update(PlaybackStatus(width=320, duration=120, position=43))
+            self.assertTrue(self.window.navigation.pop())
+            self.wait_for(self.window.continue_body.get_mapped)
+            self.assertTrue(self.has_label(episode.title, self.window.continue_body))
+            player.finished(True)
+        self.assertIsNone(self.window.state.progress(episode.pid))
+        self.assertIs(self.window.navigation.get_visible_page(), self.window.root_page)
+        self.assertFalse(self.window.continue_body.get_visible())
+
+    def test_restart_retry_preserves_the_current_attempt_position(self):
+        from limegrove.playback import PlaybackStatus
+
+        self.window.playback_confirmed = True
+        player = self.window.player
+        episode = self.client.episode
+        self.window.state.record_progress(episode.pid, episode.title, 42, 120)
+        stream = Stream("https://stream.example.invalid/episode", "hls")
+        playback = Playback(episode.versions, (stream,))
+
+        def retry_button():
+            return next(
+                (
+                    widget
+                    for widget in self.widgets(player.feedback)
+                    if isinstance(widget, self.Gtk.Button) and widget.get_label() == "Try Again"
+                ),
+                None,
+            )
+
+        with (
+            patch.object(
+                self.client, "resolve", side_effect=(BBCError("Unavailable"), playback, playback)
+            ),
+            patch.object(player.engine, "play") as play,
+            patch.object(player, "inhibit"),
+        ):
+            self.window.play_episode(episode, restart=True)
+            self.wait_for(retry_button)
+            retry_button().emit("clicked")
+            self.wait_for(lambda: play.call_count == 1)
+            self.assertEqual(play.call_args.kwargs["start"], 0)
+
+            player.update(
+                PlaybackStatus(
+                    width=320, duration=120, position=12, paused=True, error="Interrupted"
+                )
+            )
+            player.finished(False)
+            retry_button().emit("clicked")
+            self.wait_for(lambda: play.call_count == 2)
+            self.assertEqual(play.call_args.kwargs["start"], 12)
+            self.assertTrue(play.call_args.kwargs["paused"])
+
+    def test_track_choices_survive_retries_but_clear_for_new_playback(self):
+        from limegrove.playback import Gst, PlaybackStatus
+
+        self.window.playback_confirmed = True
+        player = self.window.player
+        engine = player.engine
+        episode = self.client.episode
+        stream = Stream(
+            "https://stream.example.invalid/episode", "dash", version_pid=episode.versions[0].pid
+        )
+        fresh = replace(stream, url="https://stream.example.invalid/fresh")
+        playback = Playback(episode.versions, (stream,))
+        fresh_playback = replace(playback, streams=(fresh,))
+        choices = {
+            Gst.StreamType.AUDIO: ("audio description", "en"),
+            Gst.StreamType.TEXT: ("english captions", "en"),
+        }
+        interrupted = PlaybackStatus(width=320, duration=120, position=12, error="Interrupted")
+
+        with (
+            patch.object(
+                self.client, "resolve", side_effect=(playback, playback, fresh_playback, playback)
+            ),
+            patch.object(engine, "play") as play,
+            patch.object(player, "inhibit"),
+        ):
+            self.window.play_episode(episode)
+            self.wait_for(lambda: play.call_count == 1)
+            engine._track_choices.update(choices)
+            engine._show_subtitles = True
+
+            player.update(interrupted)
+            player.finished(False)
+            retry = next(
+                widget
+                for widget in self.widgets(player.feedback)
+                if isinstance(widget, self.Gtk.Button) and widget.get_label() == "Try Again"
+            )
+            retry.emit("clicked")
+            self.wait_for(lambda: play.call_count == 2)
+            self.assertEqual(engine._track_choices, choices)
+
+            player.stream = replace(stream, expires="2000-01-01T00:00:00Z")
+            player.update(replace(interrupted, error="Access denied", access_denied=True))
+            player.finished(False)
+            self.wait_for(lambda: play.call_count == 3)
+            self.assertEqual(play.call_args.args, (fresh.url,))
+            self.assertEqual(engine._track_choices, choices)
+
+            self.window.play_episode(replace(episode, pid="m0777777"))
+            self.wait_for(lambda: play.call_count == 4)
+            self.assertEqual(engine._track_choices, {})
+            self.assertTrue(engine._show_subtitles)
+
+    def test_confirmation_and_bounded_route_fallback(self):
+        from limegrove.playback import PlaybackStatus
+
+        player = self.window.player
+        with patch.object(player.engine, "play") as play, patch.object(player, "inhibit"):
+            self.window.play_episode(self.client.episode)
+            dialog = self.window.get_visible_dialog()
+            self.assertIsInstance(dialog, self.Adw.AlertDialog)
+            play.assert_not_called()
+            dialog.emit("response", "play")
+            dialog.force_close()
+            self.wait_for(lambda: play.call_count == 1)
+            self.assertTrue(play.call_args.args[0].endswith("/first"))
+            player.update(
+                PlaybackStatus(
+                    width=320, position=12, duration=60, error="Transient stream error", paused=True
+                )
+            )
+            player.finished(False)
+            self.assertEqual(play.call_count, 2)
+            self.assertTrue(play.call_args.args[0].endswith("/second"))
+            self.assertEqual(play.call_args.kwargs["start"], 12)
+            self.assertTrue(play.call_args.kwargs["paused"])
+            self.assertEqual(self.window.state.progress(self.client.episode.pid).position, 12)
+            player.update(PlaybackStatus(error="Access denied", access_denied=True))
+            player.finished(False)
+            self.assertEqual(play.call_count, 2)
+            self.assertTrue(self.has_label("Playback Unavailable"))
+            self.assertFalse(
+                any(
+                    isinstance(widget, self.Gtk.Button) and widget.get_label() == "Try Again"
+                    for widget in self.widgets()
+                )
+            )
+
+    def test_uhd_playback_falls_back_to_standard_and_refreshes_that_route(self):
+        from limegrove.playback import Gst, PlaybackStatus
+
+        self.window.playback_confirmed = True
+        player = self.window.player
+        episode = self.client.episode
+        version = "m0444444"
+        uhd = Stream("https://stream.example.invalid/uhd", "dash", version_pid=version)
+        alternate = replace(uhd, url="https://stream.example.invalid/alternate")
+        standard = Stream("https://stream.example.invalid/standard", "hls", version_pid=version)
+        fresh = replace(standard, url="https://stream.example.invalid/fresh")
+        standard_result = Playback((), (standard,), uhd_fallback=UHDFallback.PLAYBACK_FAILED)
+        with (
+            patch.object(
+                self.client,
+                "resolve",
+                return_value=Playback((), (uhd, alternate), selector="authenticated-uhd"),
+            ) as resolve,
+            patch.object(
+                self.client,
+                "resolve_after_uhd_failure",
+                side_effect=(standard_result, replace(standard_result, streams=(fresh,))),
+            ) as recover,
+            patch.object(player.engine, "play") as play,
+            patch.object(player, "inhibit"),
+        ):
+            self.window.play_episode(episode)
+            self.wait_for(lambda: play.call_count == 1)
+            choices = {Gst.StreamType.AUDIO: ("audio description", "en")}
+            player.engine._track_choices.update(choices)
+            error = PlaybackStatus(width=3840, position=37, duration=120, error="Interrupted")
+            player.update(error)
+            player.finished(False)
+            play.assert_called_with(
+                alternate.url,
+                start=37,
+                subtitle_sidecar=None,
+                vulkan_sdr=True,
+                paused=False,
+                live=False,
+            )
+            recover.assert_not_called()
+
+            player.update(replace(error, position=41, paused=True))
+            player.finished(False)
+            self.wait_for(lambda: play.call_count == 3)
+            recover.assert_called_once_with(episode.pid, version_pid=version)
+            self.assertEqual(play.call_args.args, (standard.url,))
+            self.assertEqual(play.call_args.kwargs["start"], 41)
+            self.assertTrue(play.call_args.kwargs["paused"])
+            self.assertEqual(player.engine._track_choices, choices)
+            self.assertEqual(player._selector, "standard")
+            self.assertEqual(player._uhd_fallback, UHDFallback.PLAYBACK_FAILED)
+
+            player.stream = replace(standard, expires="2000-01-01T00:00:00Z")
+            player.update(
+                replace(error, width=1280, position=49, access_denied=True, error="Expired")
+            )
+            player.finished(False)
+            self.wait_for(lambda: play.call_count == 4)
+            self.assertEqual(recover.call_args_list, [call(episode.pid, version_pid=version)] * 2)
+            resolve.assert_called_once_with(episode.pid, version_pid=None)
+            self.assertEqual(play.call_args.args, (fresh.url,))
+            self.assertEqual(play.call_args.kwargs["start"], 49)
+
+            player.update(PlaybackStatus(error="Interrupted"))
+            player.finished(False)
+            self.assertTrue(self.has_label("Playback Unavailable"))
+            self.assertEqual(play.call_count, 4)
+            self.assertEqual(recover.call_count, 2)
+
+    def test_uhd_access_denial_does_not_trigger_standard_playback(self):
+        from limegrove.playback import PlaybackStatus
+
+        self.window.playback_confirmed = True
+        player = self.window.player
+        episode = self.client.episode
+        stream = Stream(
+            "https://stream.example.invalid/uhd", "dash", version_pid=episode.versions[0].pid
+        )
+        alternate = replace(stream, url="https://stream.example.invalid/alternate")
+        with (
+            patch.object(
+                self.client,
+                "resolve",
+                return_value=Playback((), (stream, alternate), selector="authenticated-uhd"),
+            ),
+            patch.object(self.client, "resolve_after_uhd_failure") as recover,
+            patch.object(player.engine, "play") as play,
+        ):
+            self.window.play_episode(episode)
+            self.wait_for(lambda: play.call_count == 1)
+            player.update(PlaybackStatus(error="Access denied", access_denied=True))
+            player.finished(False)
+            self.assertTrue(self.has_label("Playback Unavailable"))
+            recover.assert_not_called()
+            self.assertEqual(play.call_count, 1)
+
+    def test_expiring_cdn_response_refreshes_once_over_http(self):
+        expiry_reached = threading.Event()
+        requests = []
+
+        class CDN(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                requests.append(self.path)
+                if self.path == "/expiring.mpd":
+                    expiry_reached.set()
+                self.send_error(403)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CDN)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        player = self.window.player
+        player.engine._allow_loopback = True
+        episode = self.client.episode
+        original = episode.versions[0].pid
+        now = datetime.now(UTC)
+        old = Stream(
+            origin + "/expiring.mpd",
+            "dash",
+            expires=(now + timedelta(hours=1)).isoformat(),
+            version_pid=original,
+        )
+        fresh = replace(
+            old, url=origin + "/fresh.mpd", expires=(now + timedelta(hours=3)).isoformat()
+        )
+        is_expired = Stream.is_expired
+
+        def expiry(stream):
+            clock = now + timedelta(hours=2) if expiry_reached.is_set() else now
+            return is_expired(stream, now=clock)
+
+        self.window.playback_confirmed = True
+        with (
+            patch.object(
+                self.client, "resolve", side_effect=(Playback((), (old,)), Playback((), (fresh,)))
+            ) as resolve,
+            patch.object(Stream, "is_expired", expiry),
+        ):
+            self.window.play_episode(episode)
+            self.wait_for(lambda: self.has_label("Playback Unavailable"))
+            self.assertEqual(
+                resolve.call_args_list,
+                [call(episode.pid, version_pid=None), call(episode.pid, version_pid=original)],
+            )
+            self.assertEqual(tuple(dict.fromkeys(requests)), ("/expiring.mpd", "/fresh.mpd"))
+            self.assertTrue(player.status.access_denied)
+
+    def test_expiry_refresh_keeps_position_pause_and_rejects_stale_candidates(self):
+        from limegrove.playback import PlaybackStatus
+
+        self.window.playback_confirmed = True
+        player = self.window.player
+        episode = self.client.episode
+        original = episode.versions[0].pid
+        old = Stream("https://stream.example.invalid/old", "dash", version_pid=original)
+        stale = replace(
+            old, url="https://stream.example.invalid/stale", expires="2000-01-01T00:00:00Z"
+        )
+        fresh = replace(old, url="https://stream.example.invalid/fresh")
+        with (
+            patch.object(
+                self.client,
+                "resolve",
+                side_effect=(
+                    Playback((), (old,), selector="authenticated-uhd"),
+                    Playback((), (stale, fresh), uhd_fallback=UHDFallback.NO_DASH_CANDIDATE),
+                ),
+            ) as resolve,
+            patch.object(player.engine, "play") as play,
+            patch.object(player, "inhibit"),
+        ):
+            self.window.play_episode(episode)
+            self.wait_for(lambda: play.call_count == 1)
+            player.stream = replace(old, expires=stale.expires)
+            player.update(
+                PlaybackStatus(
+                    width=3840,
+                    duration=120,
+                    position=41,
+                    paused=True,
+                    error="Access denied",
+                    access_denied=True,
+                )
+            )
+            player.finished(False)
+            self.wait_for(lambda: play.call_count == 2)
+            resolve.assert_called_with(episode.pid, version_pid=original)
+            self.assertEqual(resolve.call_count, 2)
+            self.assertEqual(play.call_args.args, (fresh.url,))
+            self.assertEqual(play.call_args.kwargs["start"], 41)
+            self.assertTrue(play.call_args.kwargs["paused"])
+            self.assertEqual(player._selector, "standard")
+            self.assertEqual(player._uhd_fallback, UHDFallback.NO_DASH_CANDIDATE)
+
+    def test_skip_controls_follow_playing_version_and_resume_position(self):
+        from limegrove.playback import PlaybackStatus
+
+        self.window.playback_confirmed = True
+        player = self.window.player
+        button = player.skip_button
+        episode = self.client.episode
+        self.window.state.record_progress(episode.pid, episode.title, 8, 120)
+        original, described = episode.versions
+        streams = (
+            Stream(
+                "https://stream.example.invalid/original",
+                "hls",
+                version_pid=original.pid,
+                skip_segments=(
+                    SkipSegment(0, 18, "intro"),
+                    SkipSegment(24, 36, "recap"),
+                    SkipSegment(50, 121, "intro"),
+                ),
+            ),
+            Stream("https://stream.example.invalid/described", "hls", version_pid=described.pid),
+        )
+        playing = PlaybackStatus(width=1280, duration=120, position=8)
+        with (
+            patch.object(self.client, "resolve", return_value=Playback(episode.versions, streams)),
+            patch.object(player.engine, "play") as play,
+            patch.object(player.engine, "seek") as seek,
+            patch.object(player, "inhibit"),
+        ):
+            self.window.play_episode(episode)
+            self.wait_for(lambda: play.call_count == 1)
+            self.assertEqual(play.call_args.kwargs["start"], 8)
+            player.update(replace(playing, position=0, seeking=True))
+            self.assertFalse(button.get_visible())
+
+            player.update(playing)
+            self.assertTrue(button.get_visible())
+            self.assertEqual(button.get_label(), "Skip Intro")
+            self.assertEqual(button.get_accessible_role(), self.Gtk.AccessibleRole.BUTTON)
+            button.emit("clicked")
+            seek.assert_called_once_with(18)
+            player.update(replace(playing, seeking=True))
+            self.assertFalse(button.get_visible())
+            player.update(replace(playing, position=18))
+            self.assertFalse(button.get_visible())
+
+            player.update(replace(playing, position=24, paused=True))
+            self.assertTrue(button.get_visible())
+            self.assertEqual(button.get_label(), "Skip Recap")
+            button.emit("clicked")
+            seek.assert_called_with(36)
+            player.update(replace(playing, position=50))
+            self.assertFalse(button.get_visible())
+
+            player.update(playing)
+            self.assertTrue(button.get_visible())
+            player.update(replace(playing, error="Transient stream error"))
+            player.finished(False)
+            self.assertTrue(play.call_args.args[0].endswith("/described"))
+            player.update(playing)
+            self.assertFalse(button.get_visible())
+            button.emit("clicked")
+            self.assertEqual(seek.call_count, 2)
+
+    def test_episode_actions_follow_viewing_progress(self):
+        from limegrove.playback import PlaybackStatus
+
+        self.window.playback_confirmed = True
+        player = self.window.player
+        episode = self.client.episode
+        self.window.open_programme(episode)
+        self.wait_for(lambda: self.has_label("The description of the episode."))
+        page = self.window.navigation.get_visible_page()
+
+        def action(label):
+            return next(
+                widget
+                for widget in self.widgets(page)
+                if isinstance(widget, self.Gtk.Button) and widget.get_label() == label
+            )
+
+        with patch.object(player.engine, "play") as play, patch.object(player, "inhibit"):
+            self.assertFalse(action("Restart").get_visible())
+            action("Play").emit("clicked")
+            self.wait_for(lambda: play.call_count == 1 and not page.get_mapped())
+            player.update(PlaybackStatus(width=1280, duration=120, position=42))
+            self.assertIsNone(self.window.state.progress(episode.pid))
+            self.assertTrue(self.window.navigation.pop())
+            self.wait_for(lambda: self.has_label("Resume", page))
+            self.assertTrue(action("Restart").get_visible())
+            self.assertEqual(self.window.state.progress(episode.pid).position, 42)
+
+            player.update(PlaybackStatus(width=1280, duration=120, position=43))
+            action("Resume").emit("clicked")
+            self.wait_for(lambda: play.call_count == 2 and not page.get_mapped())
+            self.assertEqual(play.call_args.kwargs["start"], 43)
+            self.assertTrue(self.window.navigation.pop())
+            self.wait_for(page.get_mapped)
+            action("Restart").emit("clicked")
+            self.wait_for(lambda: play.call_count == 3 and not page.get_mapped())
+            self.assertEqual(play.call_args.kwargs["start"], 0)
+
+            player.finished(True)
+            self.wait_for(lambda: self.has_label("Play", page))
+            self.assertFalse(action("Restart").get_visible())
+            self.assertIsNone(self.window.state.progress(episode.pid))
+
+    def test_tone_mapping_preference_applies_to_next_playback(self):
+        player = self.window.player
+        streams = self.client.resolve(self.client.episode.pid).streams
+        settings = self.Gtk.Settings.get_default()
+        self.addCleanup(
+            settings.set_property,
+            "gtk-enable-animations",
+            settings.get_property("gtk-enable-animations"),
+        )
+        settings.set_property("gtk-enable-animations", False)
+        with (
+            patch.dict(os.environ, {"LIMEGROVE_VULKAN_SDR": ""}),
+            patch.object(player.engine, "_start_playback") as start,
+        ):
+            player.play_streams(Playback((), streams), None, 0, None)
+            self.assertTrue(start.call_args.kwargs["use_tone_map"])
+
+            self.window.preferences()
+            dialog = self.window.get_visible_dialog()
+            tone_map = next(
+                item
+                for item in self.widgets(dialog)
+                if isinstance(item, self.Adw.SwitchRow)
+                and item.get_title() == "Tone Map HLG to SDR"
+            )
+            self.assertTrue(tone_map.get_active())
+            switch = next(
+                item for item in self.widgets(tone_map) if isinstance(item, self.Gtk.Switch)
+            )
+            self.assertTrue(switch.activate())
+            self.wait_for(lambda: not self.window.state.vulkan_sdr())
+            self.assertEqual(start.call_count, 1)
+            dialog.force_close()
+
+            player.play_streams(Playback((), streams), None, 0, None)
+            self.assertFalse(start.call_args.kwargs["use_tone_map"])
+
+    def test_uhd_identity_picker_and_clear_apply_without_relaunch(self):
+        self.window.preferences()
+        dialog = self.window.get_visible_dialog()
+        row = next(
+            widget
+            for widget in self.widgets(dialog)
+            if isinstance(widget, self.Adw.ActionRow) and widget.get_title() == "UHD Identity"
+        )
+        controls = {
+            item.get_label(): item
+            for item in self.widgets(row)
+            if isinstance(item, self.Gtk.Button)
+        }
+        choose, clear = controls["Import…"], controls["Clear Identity"]
+        self.wait_for(choose.get_sensitive)
+        self.assertFalse(clear.get_sensitive())
+
+        file = self.Gio.File.new_for_path("/synthetic/certificate.yaml")
+        picker = Mock()
+        picker.open_finish.return_value = file
+        self.identity_store.import_file.return_value = Mock()
+        with patch.object(self.Gtk, "FileDialog", return_value=picker):
+            choose.emit("clicked")
+            parent, _cancellable, selected = picker.open.call_args.args
+            self.assertIs(parent, self.window)
+            selected(picker, None)
+        self.wait_for(clear.get_sensitive)
+        self.identity_store.import_file.assert_called_once_with(
+            file.get_path(), self.window.identity_cancellable
+        )
+        self.assertTrue(self.client.uhd_identity_configured)
+        self.assertIn("Saved", row.get_subtitle())
+
+        clear.emit("clicked")
+        self.wait_for(choose.get_sensitive)
+        self.identity_store.clear.assert_called_once_with(self.window.identity_cancellable)
+        self.assertFalse(clear.get_sensitive())
+        self.assertFalse(self.client.uhd_identity_configured)

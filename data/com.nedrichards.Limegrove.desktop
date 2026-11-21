@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Limegrove
+Comment=Browse and watch BBC television
+Exec=limegrove
+Icon=com.nedrichards.Limegrove
+Terminal=false
+Categories=AudioVideo;Video;TV;
+Keywords=BBC;iPlayer;television;live;
+StartupNotify=true

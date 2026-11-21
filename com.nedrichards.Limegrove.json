@@ -1,0 +1,60 @@
+{
+    "app-id": "com.nedrichards.Limegrove",
+    "runtime": "org.gnome.Platform",
+    "runtime-version": "51",
+    "sdk": "org.gnome.Sdk",
+    "command": "limegrove",
+    "finish-args": [
+        "--share=network",
+        "--socket=wayland",
+        "--socket=pulseaudio",
+        "--device=dri"
+    ],
+    "modules": [
+        {
+            "name": "limegrove",
+            "buildsystem": "meson",
+            "config-opts": ["-Dvulkan_sdr=enabled"],
+            "sources": [
+                {
+                    "type": "file",
+                    "path": "meson.build"
+                },
+                {
+                    "type": "file",
+                    "path": "meson.options"
+                },
+                {
+                    "type": "file",
+                    "path": "COPYING"
+                },
+                {
+                    "type": "dir",
+                    "path": "limegrove",
+                    "dest": "limegrove",
+                    "skip": [
+                        "__pycache__"
+                    ]
+                },
+                {
+                    "type": "dir",
+                    "path": "data",
+                    "dest": "data"
+                },
+                {
+                    "type": "dir",
+                    "path": "native",
+                    "dest": "native"
+                },
+                {
+                    "type": "dir",
+                    "path": "tests",
+                    "dest": "tests",
+                    "skip": [
+                        "__pycache__"
+                    ]
+                }
+            ]
+        }
+    ]
+}

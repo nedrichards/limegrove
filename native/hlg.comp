@@ -1,0 +1,116 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D luma;
+layout(set = 0, binding = 1) uniform sampler2D chroma;
+#ifndef LIMEGROVE_PLAYBACK_SHADER
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+    uint codes[18];
+    uint rgba[6];
+    uint edges[16];
+} output_data;
+#endif
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D sdr;
+layout(push_constant) uniform ChromaSampling {
+    vec2 offset;
+    uint interpolate;
+} chroma_sampling;
+
+vec3 hlg_scene_linear(vec3 encoded)
+{
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    return mix(encoded * encoded / 3.0, (exp((encoded - c) / a) + b) / 12.0,
+               greaterThan(encoded, vec3(0.5)));
+}
+
+vec3 to_sdr(vec3 codes)
+{
+    float y = (codes.x - 64.0) / 876.0;
+    vec2 chroma = (codes.yz - 512.0) / 896.0;
+    const vec3 weights = vec3(0.2627, 0.6780, 0.0593);
+    float red = y + 1.4746 * chroma.y;
+    float blue = y + 1.8814 * chroma.x;
+    float green = (y - weights.r * red - weights.b * blue) / weights.g;
+    vec3 scene = hlg_scene_linear(clamp(vec3(red, green, blue), 0.0, 1.0));
+
+    // Use the display-light levels from ITU-R BT.2446-1, section 5.2.
+    float scene_y = dot(scene, weights);
+    float gain = 291.0 * pow(scene_y, 0.03);
+    float display_y = scene_y * gain;
+
+    // Preserve display luminance below the knee. The logarithm joins it with
+    // slope 1 and maps the 291 cd/m² source peak to approximately 100 cd/m².
+    const float knee = 55.0;
+    const float shoulder = 16.5;
+    if (display_y > knee) {
+        float compressed = knee + shoulder * log(1.0 + (display_y - knee) / shoulder);
+        gain *= compressed / display_y;
+    }
+    const mat3 bt2020_to_bt709 = mat3(
+        1.66049, -0.12455, -0.01815,
+       -0.58764,  1.13290, -0.10058,
+       -0.07285, -0.00835,  1.11873
+    );
+    vec3 rgb = bt2020_to_bt709 * (scene * (gain / 100.0));
+    float grey = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float low = min(rgb.r, min(rgb.g, rgb.b));
+    float high = max(rgb.r, max(rgb.g, rgb.b));
+    float saturation = 1.0;
+    if (low < 0.0)
+        saturation = min(saturation, grey / (grey - low));
+    if (high > 1.0)
+        saturation = min(saturation, (1.0 - grey) / (high - grey));
+    vec3 linear_sdr = clamp(mix(vec3(grey), rgb, saturation), 0.0, 1.0);
+    return mix(12.92 * linear_sdr, 1.055 * pow(linear_sdr, vec3(1.0 / 2.4)) - 0.055,
+               greaterThan(linear_sdr, vec3(0.0031308)));
+}
+
+void main()
+{
+    ivec2 size = textureSize(luma, 0);
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy, size)))
+        return;
+
+    vec2 uv;
+    if (chroma_sampling.interpolate != 0u) {
+        vec2 coord = (vec2(xy) - chroma_sampling.offset) * 0.5 + 0.5;
+        uv = textureLod(chroma, coord / vec2(textureSize(chroma, 0)), 0.0).rg;
+    } else {
+        uv = texelFetch(chroma, xy / 2, 0).rg;
+    }
+    vec3 codes = vec3(texelFetch(luma, xy, 0).r, uv) * 1023.0;
+    vec4 pixel = vec4(to_sdr(codes), 1.0);
+    imageStore(sdr, xy, pixel);
+
+#ifndef LIMEGROVE_PLAYBACK_SHADER
+    if (xy.y == size.y / 2) {
+        for (int i = 0; i < 6; ++i) {
+            if (xy.x == size.x * (2 * i + 1) / 12) {
+                uvec3 rounded = uvec3(round(codes));
+                output_data.codes[3 * i] = rounded.r;
+                output_data.codes[3 * i + 1] = rounded.g;
+                output_data.codes[3 * i + 2] = rounded.b;
+                output_data.rgba[i] = packUnorm4x8(pixel);
+            }
+        }
+    }
+    int edge_index = -1;
+    int dx = xy.x - size.x / 2;
+    int dy = xy.y - 3 * size.y / 4;
+    if (xy.y == size.y / 2 && (dx == -1 || dx == 0))
+        edge_index = 4 * (dx + 1);
+    if (xy.x == size.x * 5 / 12 && (dy == -1 || dy == 0))
+        edge_index = 8 + 4 * (dy + 1);
+    if (edge_index >= 0) {
+        uvec2 raw = uvec2(round(texelFetch(chroma, xy / 2, 0).rg * 1023.0));
+        uvec2 reconstructed = uvec2(round(codes.yz));
+        output_data.edges[edge_index] = raw.r;
+        output_data.edges[edge_index + 1] = raw.g;
+        output_data.edges[edge_index + 2] = reconstructed.r;
+        output_data.edges[edge_index + 3] = reconstructed.g;
+    }
+#endif
+}

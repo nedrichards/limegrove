@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.nedrichards.Limegrove</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Limegrove</name>
+  <summary>Browse and watch BBC television</summary>
+  <developer id="com.nedrichards">
+    <name>Nick Richards</name>
+  </developer>
+  <description>
+    <p>Find BBC television programmes, browse genres and discover what is on live. Save programmes and pick up episodes where you left off.</p>
+    <p>Playback availability depends on BBC service requirements and your location.</p>
+  </description>
+  <launchable type="desktop-id">com.nedrichards.Limegrove.desktop</launchable>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" type="development" date="2026-11-20"/>
+  </releases>
+</component>
