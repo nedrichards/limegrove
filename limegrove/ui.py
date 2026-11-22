@@ -36,6 +36,8 @@ STYLES = """
 .detail-play { min-width: 108px; min-height: 36px; }
 .player-video { background: black; }
 .player-controls { padding: 8px 12px 12px; }
+.player-controls { transition: opacity 180ms ease; }
+.player-controls.controls-hidden { opacity: 0; }
 """
 
 

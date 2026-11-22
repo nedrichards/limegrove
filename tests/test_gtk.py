@@ -506,6 +506,59 @@ class GTKTest(unittest.TestCase):
         self.assertTrue(self.window.navigation.get_pop_on_escape())
         self.assertFalse(controller.emit("key-pressed", Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
 
+    def test_fullscreen_controls_reveal_and_hide_without_opacity_on_video(self):
+        from gi.repository import GLib, Gtk
+
+        player = self.window.player
+        self.window.show_player()
+        self.assertFalse(player.toolbar.get_extend_content_to_bottom_edge())
+        offload = player.video.get_child()
+        self.assertIsInstance(offload, Gtk.GraphicsOffload)
+        self.assertIs(offload.get_child(), player.picture)
+        self.assertEqual(offload.get_opacity(), 1)
+        self.assertEqual(player.picture.get_opacity(), 1)
+
+        player.fullscreen_button.grab_focus()
+        with patch.object(self.window, "is_fullscreen", return_value=True):
+            player.fullscreen_changed()
+            self.assertIs(self.window.get_focus(), player.video)
+            self.assertTrue(player.toolbar.get_extend_content_to_bottom_edge())
+            GLib.source_remove(player._controls_hide_source)
+            player._controls_hide_source = 0
+
+        with patch.object(self.window, "is_fullscreen", return_value=True):
+            player.toolbar.set_reveal_bottom_bars(False)
+            player.reveal_fullscreen_controls()
+            self.assertTrue(player.toolbar.get_reveal_bottom_bars())
+            self.assertFalse(player.controls.has_css_class("controls-hidden"))
+            self.assertTrue(player.controls.get_visible())
+
+            GLib.source_remove(player._controls_hide_source)
+            player._controls_hide_source = 0
+            player.pause_button.grab_focus()
+            GLib.source_remove(player._controls_hide_source)
+            player._controls_hide_source = 0
+            player.hide_controls_if_idle()
+            self.assertTrue(player.toolbar.get_reveal_bottom_bars())
+            self.assertTrue(player.controls.get_visible())
+            self.assertTrue(player.controls.has_css_class("controls-hidden"))
+
+            GLib.source_remove(player._controls_finish_source)
+            player._controls_finish_source = 0
+            player.finish_hiding_controls()
+            self.assertFalse(player.toolbar.get_reveal_bottom_bars())
+            self.assertFalse(player.controls.get_visible())
+            self.assertTrue(player.controls.has_css_class("controls-hidden"))
+            self.assertIs(self.window.get_focus(), player.video)
+            self.assertEqual(self.window.get_cursor().get_name(), "none")
+
+            player.on_video_pointer_activity()
+            self.assertTrue(player.toolbar.get_reveal_bottom_bars())
+            self.assertTrue(player.controls.get_visible())
+            self.assertIsNone(self.window.get_cursor())
+            self.wait_for(lambda: not player.controls.get_visible())
+            self.assertEqual(self.window.get_cursor().get_name(), "none")
+
     def test_video_diagnostics_copy_reports_rendered_format_and_omits_private_fields(self):
         from limegrove.manifests import parse_manifest
         from limegrove.playback import PlaybackStatus, VideoDelivery
