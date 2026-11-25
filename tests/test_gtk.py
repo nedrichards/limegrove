@@ -552,12 +552,58 @@ class GTKTest(unittest.TestCase):
             self.assertIs(self.window.get_focus(), player.video)
             self.assertEqual(self.window.get_cursor().get_name(), "none")
 
-            player.on_video_pointer_activity()
+            controllers = player.page.observe_controllers()
+            pointer = next(
+                item
+                for i in range(controllers.get_n_items())
+                if isinstance(item := controllers.get_item(i), Gtk.EventControllerMotion)
+            )
+            pointer.emit("motion", 120.0, 120.0)
             self.assertTrue(player.toolbar.get_reveal_bottom_bars())
             self.assertTrue(player.controls.get_visible())
             self.assertIsNone(self.window.get_cursor())
+            idle_source = player._controls_hide_source
+            pointer.emit("enter", 120.0, 120.0)
+            pointer.emit("motion", 120.0, 120.0)
+            pointer.emit("motion", 120.25, 120.25)
+            self.assertEqual(player._controls_hide_source, idle_source)
             self.wait_for(lambda: not player.controls.get_visible())
             self.assertEqual(self.window.get_cursor().get_name(), "none")
+            pointer.emit("motion", 120.25, 120.25)
+            self.assertFalse(player.controls.get_visible())
+            pointer.emit("motion", 122.0, 120.0)
+            self.assertTrue(player.controls.get_visible())
+            self.assertIsNone(self.window.get_cursor())
+
+    def test_windowed_cursor_hides_only_over_the_picture(self):
+        player = self.window.player
+        self.window.show_player()
+        self.wait_for(player.picture.get_mapped)
+        pointer = player.windowed_pointer
+
+        pointer.emit("enter", 100.0, 100.0)
+        self.assertIsNone(player.picture.get_cursor())
+        self.wait_for(lambda: player.picture.get_cursor() is not None)
+        self.assertEqual(player.picture.get_cursor().get_name(), "none")
+        self.assertIsNone(self.window.get_cursor())
+        self.assertTrue(player.controls.get_mapped())
+        self.assertTrue(player.toolbar.get_reveal_bottom_bars())
+
+        pointer.emit("motion", 100.25, 100.25)
+        self.assertEqual(player.picture.get_cursor().get_name(), "none")
+        pointer.emit("motion", 104.0, 100.0)
+        self.assertIsNone(player.picture.get_cursor())
+        self.wait_for(lambda: player.picture.get_cursor() is not None)
+        pointer.emit("leave")
+        self.assertIsNone(player.picture.get_cursor())
+        self.assertEqual(player._windowed_cursor_hide_source, 0)
+
+        pointer.emit("enter", 100.0, 100.0)
+        self.assertNotEqual(player._windowed_cursor_hide_source, 0)
+        with patch.object(self.window, "is_fullscreen", return_value=True):
+            player.fullscreen_changed()
+            self.assertEqual(player._windowed_cursor_hide_source, 0)
+            self.assertIsNone(player.picture.get_cursor())
 
     def test_video_diagnostics_copy_reports_rendered_format_and_omits_private_fields(self):
         from limegrove.manifests import parse_manifest
