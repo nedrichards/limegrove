@@ -845,6 +845,112 @@ class GTKTest(unittest.TestCase):
         self.window.show_player()
         self.assertIs(navigation.get_visible_page(), self.window.player.page)
 
+    def test_background_playback_controls_follow_the_player(self):
+        from limegrove.playback import PlaybackStatus
+
+        window = self.window
+        player = window.player
+        bar = window.playback_bar
+        episode = self.client.episode
+        window.playback_confirmed = True
+        window.set_default_size(360, 600)
+        self.wait_for(lambda: window.get_width() == 360 and window.compact_layout)
+        window.open_programme(episode)
+        details = window.navigation.get_visible_page()
+        self.wait_for(lambda: self.has_label(episode.synopsis))
+        with (
+            patch.object(player.engine, "play") as play,
+            patch.object(player.engine, "pause") as pause,
+            patch.object(player.engine, "resume") as resume,
+            patch.object(player, "inhibit"),
+        ):
+            window.play_episode(episode)
+            self.wait_for(lambda: play.call_count == 1)
+            playing = PlaybackStatus(width=320, position=12, duration=60)
+            player.update(playing)
+            self.assertFalse(bar.get_visible())
+            self.assertTrue(window.navigation.pop())
+            self.assertIs(window.navigation.get_visible_page(), details)
+            self.wait_for(bar.get_mapped)
+            self.assertTrue(self.has_label(player.title, bar))
+
+            pause_button = next(
+                child for child in self.widgets(bar) if child.get_tooltip_text() == "Pause"
+            )
+            pause_button.emit("clicked")
+            pause.assert_called_once_with()
+            player.update(replace(playing, paused=True))
+            self.assertEqual(pause_button.get_icon_name(), "media-playback-start-symbolic")
+            self.assertEqual(pause_button.get_tooltip_text(), "Play")
+            pause_button.emit("clicked")
+            resume.assert_called_once_with()
+
+            window.background_open.emit("clicked")
+            self.assertIs(window.navigation.get_visible_page(), player.page)
+            self.assertFalse(bar.get_visible())
+            window.open_search()
+            search = window.navigation.get_visible_page()
+            self.wait_for(bar.get_mapped)
+            stop = next(
+                child for child in self.widgets(bar) if child.get_tooltip_text() == "Stop Playback"
+            )
+            stop.emit("clicked")
+            self.assertFalse(bar.get_visible())
+            self.assertFalse(player.active)
+            self.assertIs(window.navigation.get_visible_page(), search)
+            self.assertIs(window.navigation.get_previous_page(search), details)
+            self.assertEqual(window.state.progress(episode.pid).position, 12)
+
+    def test_tv_licence_confirmation_remembered_and_cleared(self):
+        from limegrove.ui import MainWindow
+
+        def respond(window, label):
+            self.wait_for(lambda: window.confirmation_dialog is not None)
+            dialog = window.confirmation_dialog
+            control = next(
+                widget
+                for widget in self.widgets(dialog)
+                if isinstance(widget, self.Gtk.Button) and widget.get_label() == label
+            )
+            control.emit("clicked")
+            self.wait_for(lambda: window.get_visible_dialog() is None)
+
+        played = Mock()
+        self.window.confirm_playback(played)
+        respond(self.window, "Cancel")
+        played.assert_not_called()
+        self.assertFalse(self.window.state.tv_licence_confirmed())
+
+        self.window.confirm_playback(played)
+        respond(self.window, "Confirm & Watch")
+        played.assert_called_once_with()
+        self.wait_for(lambda: self.window.licence_saved is True)
+
+        state = State(self.window.state.path)
+        reopened = MainWindow(self.app, self.client, state, self.identity_store)
+        self.addCleanup(reopened.destroy)
+        self.addCleanup(reopened.on_close)
+        reopened.present()
+        next_play = Mock()
+        reopened.confirm_playback(next_play)
+        self.wait_for(lambda: next_play.call_count == 1)
+        self.assertIsNone(reopened.confirmation_dialog)
+
+        reopened.preferences()
+        dialog = reopened.get_visible_dialog()
+        row, clear = reopened.licence_controls
+        self.assertEqual(row.get_subtitle(), "Remembered on this device.")
+        self.assertTrue(clear.get_sensitive())
+        clear.emit("clicked")
+        self.wait_for(lambda: reopened.licence_saved is False)
+        self.assertFalse(clear.get_sensitive())
+        self.assertFalse(state.tv_licence_confirmed())
+        dialog.force_close()
+
+        reopened.confirm_playback(next_play)
+        respond(reopened, "Cancel")
+        next_play.assert_called_once_with()
+
     def test_playback_releases_idle_inhibition_on_pause_stop_and_error(self):
         from limegrove.playback import PlaybackStatus
 
@@ -1027,6 +1133,7 @@ class GTKTest(unittest.TestCase):
         player = self.window.player
         with patch.object(player.engine, "play") as play, patch.object(player, "inhibit"):
             self.window.play_episode(self.client.episode)
+            self.wait_for(lambda: self.window.get_visible_dialog() is not None)
             dialog = self.window.get_visible_dialog()
             self.assertIsInstance(dialog, self.Adw.AlertDialog)
             play.assert_not_called()

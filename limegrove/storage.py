@@ -111,6 +111,16 @@ class State:
             (int(bool(value)),),
         )
 
+    def tv_licence_confirmed(self) -> bool:
+        rows = self._read("SELECT value FROM settings WHERE key='tv_licence_confirmed'")
+        return bool(rows and rows[0][0])
+
+    def set_tv_licence_confirmed(self, confirmed):
+        if confirmed:
+            self._write("INSERT OR REPLACE INTO settings VALUES ('tv_licence_confirmed', 1)", ())
+        else:
+            self._write("DELETE FROM settings WHERE key='tv_licence_confirmed'", ())
+
     def vulkan_sdr(self) -> bool:
         rows = self._read("SELECT value FROM settings WHERE key='vulkan_sdr'")
         return not rows or bool(rows[0][0])

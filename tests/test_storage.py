@@ -38,6 +38,14 @@ class StateTest(unittest.TestCase):
         self.state.set_autoplay_next(False)
         self.assertFalse(State(self.path).autoplay_next())
 
+    def test_tv_licence_confirmation_persists_until_cleared(self):
+        self.assertFalse(self.state.tv_licence_confirmed())
+        self.state.set_tv_licence_confirmed(True)
+        reopened = State(self.path)
+        self.assertTrue(reopened.tv_licence_confirmed())
+        reopened.set_tv_licence_confirmed(False)
+        self.assertFalse(State(self.path).tv_licence_confirmed())
+
     def test_vulkan_sdr_defaults_on_and_persists_an_explicit_choice(self):
         self.assertTrue(self.state.vulkan_sdr())
         self.state.set_autoplay_next(False)

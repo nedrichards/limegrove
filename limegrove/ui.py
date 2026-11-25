@@ -11,7 +11,7 @@ gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import APP_ID  # noqa: E402
 from .bbc import RED_BUTTON, BBCClient, BBCError, Programme, parse_pid  # noqa: E402
@@ -79,6 +79,7 @@ button.detail-action, menubutton.detail-action > button {
   min-height: 40px;
   padding: 0;
 }
+.background-playback { padding: 6px 12px; }
 .player-video { background: black; }
 .player-controls { padding: 8px 12px 12px; }
 .player-controls { transition: opacity 180ms ease; }
@@ -198,7 +199,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.artwork_bytes = lru_cache(maxsize=96)(lambda item: self.client.fetch_artwork(item))
         self.closed = False
         self.play_generation = 0
+        self.playback_open = False
         self.playback_confirmed = False
+        self.licence_saved = None
+        self.licence_controls = None
+        self.confirmation_dialog = None
+        self.pending_confirmation = None
         self.continue_body = None
         self.compact_layout = False
         self.catalogue_grids = []
@@ -211,12 +217,6 @@ class MainWindow(Adw.ApplicationWindow):
         switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
         self.header.set_title_widget(switcher)
         self.header.pack_start(icon_button("system-search-symbolic", "Search", self.open_search))
-        self.now_playing = icon_button(
-            "media-playback-start-symbolic", "Now Playing", self.show_player
-        )
-        self.now_playing.set_visible(False)
-        self.header.pack_end(self.now_playing)
-
         menu = Gio.Menu()
         menu.append("Preferences", "win.preferences")
         menu.append("Keyboard Shortcuts", "win.shortcuts")
@@ -258,20 +258,26 @@ class MainWindow(Adw.ApplicationWindow):
         toolbar.add_bottom_bar(bottom_switcher)
         self.root_page = Adw.NavigationPage(title="Limegrove", child=toolbar)
         self.navigation.add(self.root_page)
-        self.overlay = Adw.ToastOverlay(child=self.navigation)
-        self.set_content(self.overlay)
-
         from .player_view import PlayerView
 
         self.player = PlayerView(self)
         self.navigation.add(self.player.page)
         self.player.page.connect("hiding", lambda _page: self.player.checkpoint(force=True))
+        shell = Adw.ToolbarView(content=self.navigation, bottom_bar_style=Adw.ToolbarStyle.RAISED)
+        shell.add_bottom_bar(self.background_playback_controls())
+        self.overlay = Adw.ToastOverlay(child=shell)
+        self.set_content(self.overlay)
         self.navigation.connect("notify::visible-page", self.navigation_changed)
         self.stack.connect("notify::visible-child-name", self.section_changed)
         self.connect("close-request", self.on_close)
         self.install_actions()
         self.identity_startup = self.change_uhd_identity(
             partial(self.identity_store.load, self.identity_cancellable)
+        )
+        self.submit(
+            self.state.tv_licence_confirmed,
+            self.licence_loaded,
+            lambda _message: self.licence_loaded(False),
         )
         self.section_changed()
 
@@ -774,6 +780,43 @@ class MainWindow(Adw.ApplicationWindow):
                 self.render_saved()
         if self.navigation.get_visible_page() is not self.player.page and self.is_fullscreen():
             self.unfullscreen()
+        self.refresh_background_playback()
+
+    def background_playback_controls(self):
+        bar = Gtk.Box(spacing=8, visible=False, accessible_role=Gtk.AccessibleRole.TOOLBAR)
+        bar.add_css_class("background-playback")
+        bar.update_property([Gtk.AccessibleProperty.LABEL], ["Now Playing"])
+        self.playback_bar = bar
+
+        content = Gtk.Box(spacing=8)
+        content.append(Gtk.Image(icon_name="video-display-symbolic"))
+        self.background_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        content.append(self.background_title)
+        open_player = Gtk.Button(child=content, hexpand=True, tooltip_text="Open Player")
+        open_player.add_css_class("flat")
+        open_player.connect("clicked", self.show_player)
+        bar.append(open_player)
+        self.background_open = open_player
+
+        pause = icon_button("media-playback-pause-symbolic", "Pause", self.player.toggle_pause)
+        pause.connect(
+            "notify::tooltip-text",
+            lambda control, _prop: control.update_property(
+                [Gtk.AccessibleProperty.LABEL], [control.get_tooltip_text()]
+            ),
+        )
+        for name in ("icon-name", "tooltip-text", "sensitive"):
+            self.player.pause_button.bind_property(
+                name, pause, name, GObject.BindingFlags.SYNC_CREATE
+            )
+        bar.append(pause)
+        bar.append(icon_button("media-playback-stop-symbolic", "Stop Playback", self.stop_playback))
+        return bar
+
+    def refresh_background_playback(self):
+        self.playback_bar.set_visible(
+            self.playback_open and self.navigation.get_visible_page() is not self.player.page
+        )
 
     def open_search(self, *_args):
         if self.navigation.get_visible_page_tag() == "search":
@@ -1113,28 +1156,86 @@ class MainWindow(Adw.ApplicationWindow):
         render(names[index])
 
     def confirm_playback(self, callback, *, programme=None):
-        if self.playback_confirmed:
+        if self.playback_confirmed or self.licence_saved:
             callback()
             return
-        body = "Confirm that you are signed in to BBC iPlayer, are in an eligible location and are covered by a TV Licence."
+        if self.licence_saved is None:
+            self.pending_confirmation = partial(
+                self.confirm_playback, callback, programme=programme
+            )
+            return
+        if self.confirmation_dialog is not None:
+            return
+        body = (
+            "Confirm that you are signed in to BBC iPlayer, are in an eligible location and are "
+            "covered by a TV Licence. Limegrove remembers your confirmation on this device "
+            "until you clear it in Preferences."
+        )
         dialog = Adw.AlertDialog(heading="Watch BBC iPlayer", body=body)
+        self.confirmation_dialog = dialog
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("bbc", "Open BBC iPlayer")
-        dialog.add_response("play", "Continue")
+        dialog.add_response("play", "Confirm & Watch")
         dialog.set_response_appearance("play", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
 
         def responded(_dialog, response):
+            self.confirmation_dialog = None
             if response == "bbc":
                 path = f"/iplayer/episode/{programme}" if programme else "/iplayer"
                 Gtk.UriLauncher(uri=f"https://www.bbc.co.uk{path}").launch(self, None, None)
             elif response == "play":
-                self.playback_confirmed = True
+                self.store_licence_confirmation(True)
                 callback()
 
         dialog.connect("response", responded)
         dialog.present(self)
+
+    def licence_loaded(self, saved):
+        self.licence_saved = saved
+        self.refresh_licence_controls()
+        pending = self.pending_confirmation
+        self.pending_confirmation = None
+        if pending is not None:
+            pending()
+
+    def refresh_licence_controls(self):
+        if self.licence_controls is None:
+            return
+        row, clear_confirmation = self.licence_controls
+        if self.licence_saved is None:
+            status = "Updating confirmation…"
+        elif self.licence_saved:
+            status = "Remembered on this device."
+        elif self.playback_confirmed:
+            status = "Confirmed for this session."
+        else:
+            status = "You’ll be asked before playback."
+        row.set_subtitle(status)
+        clear_confirmation.set_sensitive(
+            self.licence_saved is not None and (self.licence_saved or self.playback_confirmed)
+        )
+
+    def store_licence_confirmation(self, confirmed):
+        previous = self.licence_saved
+        self.playback_confirmed = confirmed
+        self.licence_saved = None
+        self.refresh_licence_controls()
+
+        def failed(_message):
+            self.licence_loaded(previous)
+            self.toast(
+                "Couldn’t remember the TV Licence confirmation."
+                if confirmed
+                else "Couldn’t clear the TV Licence confirmation."
+            )
+
+        self.submit(
+            partial(self.state.set_tv_licence_confirmed, confirmed),
+            lambda _result: self.licence_loaded(confirmed),
+            failed,
+        )
 
     def play_episode(self, item, episodes=(), *, restart=False, version_pid=None):
         def play():
@@ -1266,14 +1367,19 @@ class MainWindow(Adw.ApplicationWindow):
                 self.player.show_error(message)
 
         self.player.prepare(title, item, episodes, preserve_tracks=preserve_tracks)
-        self.now_playing.set_visible(True)
+        self.playback_open = True
+        self.background_title.set_label(title)
+        self.background_open.update_property(
+            [Gtk.AccessibleProperty.LABEL], [f"Open Player: {title}"]
+        )
         self.show_player()
         self.submit(fetch, play, failed, denied=denied)
 
-    def stop_playback(self):
+    def stop_playback(self, *_args):
         self.play_generation += 1
+        self.playback_open = False
         self.player.stop()
-        self.now_playing.set_visible(False)
+        self.refresh_background_playback()
         player_page = self.player.page
         visible = self.navigation.get_visible_page()
         if visible is player_page:
@@ -1393,6 +1499,17 @@ class MainWindow(Adw.ApplicationWindow):
             "notify::active", lambda row, _value: self.state.set_vulkan_sdr(row.get_active())
         )
         preferences.add(tone_map)
+        licence = Adw.ActionRow(title="TV Licence Confirmation")
+        clear_confirmation = button("Clear", lambda _button: self.store_licence_confirmation(False))
+        clear_confirmation.set_valign(Gtk.Align.CENTER)
+        clear_confirmation.update_property(
+            [Gtk.AccessibleProperty.LABEL], ["Clear TV Licence Confirmation"]
+        )
+        licence.add_suffix(clear_confirmation)
+        preferences.add(licence)
+        self.licence_controls = licence, clear_confirmation
+        self.refresh_licence_controls()
+        dialog.connect("closed", lambda _dialog: setattr(self, "licence_controls", None))
         page.add(preferences)
         identity = Adw.PreferencesGroup(title="BBC Ultra HD")
         identity_row = Adw.ActionRow(title="UHD Identity")
