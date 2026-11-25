@@ -14,7 +14,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import APP_ID  # noqa: E402
-from .bbc import BBCClient, BBCError, Programme, parse_pid  # noqa: E402
+from .bbc import RED_BUTTON, BBCClient, BBCError, Programme, parse_pid  # noqa: E402
 from .capabilities import detect_video_capabilities  # noqa: E402
 from .identity_store import UHDIdentityStore  # noqa: E402
 from .playback import prepare_subtitle_sidecar, vulkan_sdr_requested  # noqa: E402
@@ -29,6 +29,35 @@ SECTIONS = (
     ("uhd", "Ultra HD", "video-display-symbolic"),
     ("saved", "Saved", "user-bookmarks-symbolic"),
 )
+CATEGORY_ICONS = {
+    "drama-and-soaps": "limegrove-theatre-symbolic",
+    "films": "limegrove-film-symbolic",
+    "comedy": "face-laugh-symbolic",
+    "documentaries": "camera-video-symbolic",
+    "sport": "limegrove-football-symbolic",
+    "news": "limegrove-news-symbolic",
+    "entertainment": "starred-symbolic",
+    "music": "audio-x-generic-symbolic",
+    "food": "limegrove-cutlery-symbolic",
+    "lifestyle": "user-home-symbolic",
+    "history": "document-open-recent-symbolic",
+    "science-and-nature": "emoji-nature-symbolic",
+    "arts": "applications-graphics-symbolic",
+    "archive": "package-x-generic-symbolic",
+}
+CHANNEL_BADGES = {
+    "BBC One": "1",
+    "BBC Two": "2",
+    "BBC Three": "3",
+    "BBC Four": "4",
+    "CBBC": "CBBC",
+    "CBeebies": "CBeebies",
+    "BBC Scotland": "Scotland",
+    "BBC News": "News",
+    "BBC Parliament": "Parliament",
+    "BBC ALBA": "ALBA",
+    "S4C": "S4C",
+}
 STYLES = """
 .catalogue-card { padding: 0; border-radius: 12px; }
 .programme-art { border-radius: 12px; background: var(--card-bg-color); }
@@ -36,7 +65,20 @@ STYLES = """
 .programme-copy { padding: 8px 12px 12px; }
 .discovery-tile { padding: 12px; border-radius: 12px; }
 .live-tile { min-height: 72px; }
-.detail-play { min-width: 108px; min-height: 36px; }
+.channel-badge {
+  background: alpha(currentColor, 0.10);
+  border-radius: 8px;
+  min-width: 34px;
+  min-height: 32px;
+  padding: 0 8px;
+  font-weight: bold;
+}
+.detail-play { min-width: 108px; min-height: 40px; padding-top: 0; padding-bottom: 0; }
+button.detail-action, menubutton.detail-action > button {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+}
 .player-video { background: black; }
 .player-controls { padding: 8px 12px 12px; }
 .player-controls { transition: opacity 180ms ease; }
@@ -564,7 +606,7 @@ class MainWindow(Adw.ApplicationWindow):
                 body, "No Featured Programmes", "Try Browse or Search.", "video-x-generic-symbolic"
             )
 
-    def discovery_tiles(self, box, items, activate, icon, *, live=False):
+    def discovery_tiles(self, box, items, activate, icon_for, *, live=False):
         grid = Gtk.FlowBox(
             homogeneous=True,
             selection_mode=Gtk.SelectionMode.NONE,
@@ -574,13 +616,24 @@ class MainWindow(Adw.ApplicationWindow):
             column_spacing=8,
         )
         for item in items:
-            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            panel.append(Gtk.Image.new_from_icon_name(icon))
-            title = copy(item.title, style="heading")
-            title.set_xalign(0.5)
-            title.set_justify(Gtk.Justification.CENTER)
-            title.set_max_width_chars(16)
-            panel.append(title)
+            panel = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER
+            )
+            badge = None
+            if live:
+                badge = "Red" if item.id == RED_BUTTON else CHANNEL_BADGES.get(item.title)
+            if badge:
+                marker = Gtk.Label(label=badge, halign=Gtk.Align.CENTER)
+                marker.add_css_class("channel-badge")
+                panel.append(marker)
+            else:
+                panel.append(Gtk.Image(icon_name=icon_for(item), pixel_size=32))
+            if badge != item.title:
+                title = copy(item.title, style="heading")
+                title.set_xalign(0.5)
+                title.set_justify(Gtk.Justification.CENTER)
+                title.set_max_width_chars(16)
+                panel.append(title)
             detail = item.event if live else ""
             if detail:
                 subtitle = copy(detail, style="dim-label", lines=2)
@@ -613,23 +666,23 @@ class MainWindow(Adw.ApplicationWindow):
         categories, collections = result
         body = self.bodies["browse"]
         clear(body)
-        for title, entries, icon, activate in (
+        for title, entries, icon_for, activate in (
             (
                 "Categories",
                 categories,
-                "view-grid-symbolic",
+                lambda item: CATEGORY_ICONS.get(item.id, "view-grid-symbolic"),
                 partial(self.open_collection, self.client.category_page, paged=True),
             ),
             (
                 "Collections",
                 collections,
-                "folder-videos-symbolic",
+                lambda _item: "folder-symbolic",
                 partial(self.open_collection, self.client.collection),
             ),
         ):
             if entries:
                 body.append(heading(title))
-                self.discovery_tiles(body, entries, activate, icon)
+                self.discovery_tiles(body, entries, activate, icon_for)
         if not categories and not collections:
             notice(body, "No Collections", "Try searching for a programme.", "view-grid-symbolic")
 
@@ -671,14 +724,14 @@ class MainWindow(Adw.ApplicationWindow):
         body.append(heading("Live Channels"))
         if channels:
             self.discovery_tiles(
-                body, channels, self.play_live, "media-playback-start-symbolic", live=True
+                body, channels, self.play_live, lambda _item: "video-display-symbolic", live=True
             )
         else:
             notice(body, "No Live Channels", "Check again later.", "video-display-symbolic")
         if specials:
             body.append(heading("Special Streams"))
             self.discovery_tiles(
-                body, specials, self.play_live, "media-playback-start-symbolic", live=True
+                body, specials, self.play_live, lambda _item: "video-display-symbolic", live=True
             )
 
     def render_uhd(self, items):
@@ -893,6 +946,7 @@ class MainWindow(Adw.ApplicationWindow):
         saved_id = item.parent_pid or item.pid
         saved = {entry.pid for entry in self.state.saved()}
         save = Gtk.ToggleButton(icon_name="user-bookmarks-symbolic", active=saved_id in saved)
+        save.add_css_class("detail-action")
 
         def update_label():
             label = "Remove from Saved" if save.get_active() else "Save Programme"
@@ -921,14 +975,18 @@ class MainWindow(Adw.ApplicationWindow):
             if item.kind == "programme":
                 box.insert_child_after(episode_label, group.get_prev_sibling())
 
-            play = button("Play", lambda _button: self.play_episode(target, episodes))
+            play_content = Adw.ButtonContent(icon_name="media-playback-start-symbolic")
+            play = Gtk.Button(child=play_content)
+            play.connect("clicked", lambda _button: self.play_episode(target, episodes))
             play.add_css_class("suggested-action")
             play.add_css_class("pill")
             play.add_css_class("detail-play")
-            restart = button(
-                "Restart", lambda _button: self.play_episode(target, episodes, restart=True)
+            restart = icon_button(
+                "media-skip-backward-symbolic",
+                "Restart",
+                lambda _button: self.play_episode(target, episodes, restart=True),
             )
-            restart.add_css_class("pill")
+            restart.add_css_class("detail-action")
 
             def refresh_progress():
                 nonlocal target
@@ -947,7 +1005,9 @@ class MainWindow(Adw.ApplicationWindow):
                     episode_label.set_label(target.subtitle or target.title)
                 else:
                     progress = self.state.progress(item.pid)
-                play.set_label("Resume" if progress else "Play")
+                label = "Resume" if progress else "Play"
+                play_content.set_label(label)
+                play.update_property([Gtk.AccessibleProperty.LABEL], [label])
                 restart.set_visible(progress is not None)
                 return GLib.SOURCE_REMOVE
 
@@ -980,6 +1040,7 @@ class MainWindow(Adw.ApplicationWindow):
         chooser = Gtk.MenuButton(
             icon_name="view-more-symbolic", tooltip_text="Choose Episode Version"
         )
+        chooser.add_css_class("detail-action")
         chooser.update_property([Gtk.AccessibleProperty.LABEL], ["Choose Episode Version"])
         popover = Gtk.Popover()
         options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
@@ -1338,9 +1399,13 @@ class MainWindow(Adw.ApplicationWindow):
         choose = Gtk.Button(label="Import…", valign=Gtk.Align.CENTER)
         choose.update_property([Gtk.AccessibleProperty.LABEL], ["Import UHD Identity"])
         choose.connect("clicked", self.choose_uhd_identity)
-        clear_identity = Gtk.Button(label="Clear Identity", valign=Gtk.Align.CENTER)
         clear_saved = partial(self.identity_store.clear, self.identity_cancellable)
-        clear_identity.connect("clicked", lambda _button: self.change_uhd_identity(clear_saved))
+        clear_identity = icon_button(
+            "user-trash-symbolic",
+            "Clear UHD Identity",
+            lambda _button: self.change_uhd_identity(clear_saved),
+        )
+        clear_identity.set_valign(Gtk.Align.CENTER)
         identity_row.add_suffix(choose)
         identity_row.add_suffix(clear_identity)
         identity.add(identity_row)
@@ -1437,10 +1502,14 @@ class Limegrove(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        display = Gdk.Display.get_default()
+        Gtk.IconTheme.get_for_display(display).add_search_path(
+            str(Path(__file__).with_name("icons"))
+        )
         css = Gtk.CssProvider()
         css.load_from_string(STYLES)
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
     def do_activate(self):

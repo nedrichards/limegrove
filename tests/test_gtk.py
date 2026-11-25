@@ -54,7 +54,11 @@ class FixtureBBC:
         return None
 
     def categories(self):
-        return (Category("documentaries", "Documentaries"),)
+        return (
+            Category("documentaries", "Documentaries"),
+            Category("drama-and-soaps", "Drama & Soaps"),
+            Category("new-genre", "New Genre"),
+        )
 
     def collections(self):
         return (Category("nature", "Nature"),)
@@ -92,7 +96,11 @@ class FixtureBBC:
         )
 
     def live_channels(self):
-        return (LiveChannel("bbc_one_london", "BBC One"),)
+        return (
+            LiveChannel("bbc_one_london", "BBC One"),
+            LiveChannel("cbbc", "CBBC"),
+            LiveChannel("new_channel", "New Channel"),
+        )
 
     def live_specials(self):
         return (LiveChannel("red_button_one", "Red Button One", "Special Event"),)
@@ -190,6 +198,20 @@ class GTKTest(unittest.TestCase):
         self.window.stack.set_visible_child_name("live")
         self.wait_for(lambda: self.has_label("Red Button One"))
         self.assertTrue(self.has_label("Special Event"))
+        live = self.window.bodies["live"]
+        tiles = [
+            widget
+            for widget in self.widgets(live)
+            if isinstance(widget, self.Gtk.Button) and widget.has_css_class("live-tile")
+        ]
+        self.assertTrue(self.has_label("1", tiles[0]))
+        self.assertTrue(self.has_label("BBC One", tiles[0]))
+        self.assertTrue(tiles[1].get_child().get_first_child().has_css_class("channel-badge"))
+        self.assertIsNone(tiles[1].get_child().get_first_child().get_next_sibling())
+        self.assertEqual(
+            tiles[2].get_child().get_first_child().get_icon_name(), "video-display-symbolic"
+        )
+        self.assertTrue(self.has_label("Red", tiles[3]))
 
     def test_compact_home_appends_catalogue_cards_on_scroll(self):
         self.wait_for(lambda: self.has_label(self.client.episode.title))
@@ -325,6 +347,28 @@ class GTKTest(unittest.TestCase):
         self.window.stack.set_visible_child_name("browse")
         browse = self.window.bodies["browse"]
         self.wait_for(lambda: self.has_label("Documentaries", browse) and browse.get_mapped())
+        from gi.repository import Gdk
+
+        from limegrove.ui import CATEGORY_ICONS
+
+        theme = self.Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        for icon in CATEGORY_ICONS.values():
+            with self.subTest(icon=icon):
+                self.assertTrue(theme.has_icon(icon))
+        icons = [
+            widget.get_icon_name()
+            for widget in self.widgets(browse)
+            if isinstance(widget, self.Gtk.Image)
+        ]
+        self.assertEqual(
+            icons,
+            [
+                "camera-video-symbolic",
+                "limegrove-theatre-symbolic",
+                "view-grid-symbolic",
+                "folder-symbolic",
+            ],
+        )
         self.window.open_search()
         self.assertIs(self.window.navigation.get_visible_page(), self.window.root_page)
         search = self.window.browse_search
@@ -1290,7 +1334,14 @@ class GTKTest(unittest.TestCase):
             return next(
                 widget
                 for widget in self.widgets(page)
-                if isinstance(widget, self.Gtk.Button) and widget.get_label() == label
+                if isinstance(widget, self.Gtk.Button)
+                and (
+                    widget.get_tooltip_text() == label
+                    or (
+                        isinstance(child := widget.get_child(), self.Adw.ButtonContent)
+                        and child.get_label() == label
+                    )
+                )
             )
 
         with patch.object(player.engine, "play") as play, patch.object(player, "inhibit"):
@@ -1365,11 +1416,11 @@ class GTKTest(unittest.TestCase):
             if isinstance(widget, self.Adw.ActionRow) and widget.get_title() == "UHD Identity"
         )
         controls = {
-            item.get_label(): item
+            item.get_tooltip_text() or item.get_label(): item
             for item in self.widgets(row)
             if isinstance(item, self.Gtk.Button)
         }
-        choose, clear = controls["Import…"], controls["Clear Identity"]
+        choose, clear = controls["Import…"], controls["Clear UHD Identity"]
         self.wait_for(choose.get_sensitive)
         self.assertFalse(clear.get_sensitive())
 
