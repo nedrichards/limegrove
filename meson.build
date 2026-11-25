@@ -1,4 +1,4 @@
-project('limegrove', version: '0.1.0', meson_version: '>=1.3', license: 'GPL-3.0-or-later')
+project('limegrove', version: files('limegrove/VERSION'), meson_version: '>=1.3', license: 'GPL-3.0-or-later')
 
 python = import('python').find_installation('python3')
 if not python.language_version().version_compare('>=3.14')

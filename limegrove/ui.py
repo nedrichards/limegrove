@@ -3,6 +3,7 @@
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from datetime import datetime
 from functools import lru_cache, partial
+from pathlib import Path
 
 import gi
 
@@ -18,6 +19,8 @@ from .capabilities import detect_video_capabilities  # noqa: E402
 from .identity_store import UHDIdentityStore  # noqa: E402
 from .playback import prepare_subtitle_sidecar, vulkan_sdr_requested  # noqa: E402
 from .storage import State  # noqa: E402
+
+APP_VERSION = Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
 
 SECTIONS = (
     ("home", "Home", "go-home-symbolic"),
@@ -1403,7 +1406,12 @@ class MainWindow(Adw.ApplicationWindow):
         dialog = Adw.AboutDialog(
             application_name="Limegrove",
             application_icon=APP_ID,
-            comments="A native viewer for BBC iPlayer.",
+            developer_name="Nick Richards",
+            version=APP_VERSION,
+            comments="Browse and watch BBC television on GNOME.",
+            developers=["Nick Richards https://www.nedrichards.com/"],
+            copyright="© 2026 Nick Richards",
+            license_type=Gtk.License.GPL_3_0,
         )
         dialog.present(self)
 

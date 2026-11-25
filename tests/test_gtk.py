@@ -443,6 +443,20 @@ class GTKTest(unittest.TestCase):
         self.window.shortcuts()
         self.assertIsInstance(self.window.get_visible_dialog(), self.Adw.ShortcutsDialog)
 
+    def test_about_action_shows_version_credits_and_license(self):
+        from limegrove import APP_ID
+
+        self.window.lookup_action("about").activate(None)
+        dialog = self.window.get_visible_dialog()
+        self.assertIsInstance(dialog, self.Adw.AboutDialog)
+        self.assertEqual(dialog.get_application_icon(), APP_ID)
+        self.assertEqual(dialog.get_application_name(), "Limegrove")
+        self.assertRegex(dialog.get_version(), r"^\d+\.\d+\.\d+")
+        self.assertEqual(dialog.get_developer_name(), "Nick Richards")
+        self.assertIn("Nick Richards", dialog.get_developers()[0])
+        self.assertIn("Nick Richards", dialog.get_copyright())
+        self.assertEqual(dialog.get_license_type(), self.Gtk.License.GPL_3_0)
+
     def test_compact_player_shows_feature_length_time_and_received_hdr(self):
         from limegrove.playback import PlaybackStatus
 
