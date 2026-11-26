@@ -224,6 +224,18 @@ class PlayerView:
         controls.append(row)
         controls.append(self.quality)
         self.toolbar.add_bottom_bar(controls)
+        self.controls_pointer = Gtk.EventControllerMotion()
+        self.controls_pointer.connect(
+            "notify::contains-pointer", self.fullscreen_interaction_changed
+        )
+        controls.add_controller(self.controls_pointer)
+        self.skip_pointer = Gtk.EventControllerMotion()
+        self.skip_pointer.connect("notify::contains-pointer", self.fullscreen_interaction_changed)
+        self.skip_button.add_controller(self.skip_pointer)
+        self.skip_button.connect("unmap", self.fullscreen_interaction_changed)
+        volume_popup = self.volume_button.get_popup()
+        volume_popup.connect("map", self.fullscreen_interaction_changed)
+        volume_popup.connect("unmap", self.fullscreen_interaction_changed)
         self.page = Adw.NavigationPage(title="Now Playing", child=self.toolbar)
         fullscreen_keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.BUBBLE)
         fullscreen_keys.connect("key-pressed", self.leave_fullscreen_key)
@@ -733,6 +745,8 @@ class PlayerView:
 
     def track_popover(self, menu, tracks, select, selected, *, can_disable=False):
         popover = Gtk.Popover()
+        popover.connect("map", self.fullscreen_interaction_changed)
+        popover.connect("unmap", self.fullscreen_interaction_changed)
         entries = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         entries.set_margin_start(8)
         entries.set_margin_end(8)
@@ -842,6 +856,27 @@ class PlayerView:
         self.toolbar.set_reveal_bottom_bars(True)
         self.schedule_controls_hide()
 
+    def controls_in_use(self):
+        return (
+            self.controls_pointer.contains_pointer()
+            or (self.skip_button.get_mapped() and self.skip_pointer.contains_pointer())
+            or any(
+                popover is not None and popover.get_mapped()
+                for popover in (
+                    self.audio.get_popover(),
+                    self.subtitles.get_popover(),
+                    self.volume_button.get_popup(),
+                )
+            )
+        )
+
+    def fullscreen_interaction_changed(self, *_args):
+        if self.window.is_fullscreen() and self.controls.get_visible():
+            if self.controls_in_use():
+                self.reveal_fullscreen_controls()
+            else:
+                self.schedule_controls_hide()
+
     def schedule_controls_hide(self):
         if self._controls_hide_source:
             GLib.source_remove(self._controls_hide_source)
@@ -850,6 +885,7 @@ class PlayerView:
             self.window.is_fullscreen()
             and self.controls.get_visible()
             and not self.controls.has_css_class("controls-hidden")
+            and not self.controls_in_use()
         ):
             self._controls_hide_source = GLib.timeout_add(
                 _PLAYER_IDLE_MS, self.hide_controls_if_idle
@@ -857,7 +893,7 @@ class PlayerView:
 
     def hide_controls_if_idle(self):
         self._controls_hide_source = 0
-        if not self.window.is_fullscreen():
+        if not self.window.is_fullscreen() or self.controls_in_use():
             return GLib.SOURCE_REMOVE
         self.window.set_cursor_from_name("none")
         self.controls.add_css_class("controls-hidden")
@@ -869,6 +905,9 @@ class PlayerView:
     def finish_hiding_controls(self):
         self._controls_finish_source = 0
         if not self.window.is_fullscreen():
+            return GLib.SOURCE_REMOVE
+        if self.controls_in_use():
+            self.reveal_fullscreen_controls()
             return GLib.SOURCE_REMOVE
         focus = self.window.get_focus()
         if focus is not None and focus.is_ancestor(self.controls):
@@ -922,11 +961,14 @@ class PlayerView:
         self.fullscreen_button.set_tooltip_text(label)
         self.fullscreen_button.update_property([Gtk.AccessibleProperty.LABEL], [label])
         if fullscreen:
+            self.controls.add_css_class("osd")
             # Give playback shortcuts focus when entering from the fullscreen button.
             self.video.grab_focus()
             self.schedule_controls_hide()
-        elif self.windowed_pointer.contains_pointer():
-            self.schedule_windowed_cursor_hide()
+        else:
+            self.controls.remove_css_class("osd")
+            if self.windowed_pointer.contains_pointer():
+                self.schedule_windowed_cursor_hide()
 
     def leave_fullscreen_key(self, _controller, keyval, _keycode, state):
         self.reveal_fullscreen_controls()

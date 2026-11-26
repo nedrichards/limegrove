@@ -564,6 +564,73 @@ class GTKTest(unittest.TestCase):
         self.assertTrue(self.window.navigation.get_pop_on_escape())
         self.assertFalse(controller.emit("key-pressed", Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
 
+    def test_fullscreen_hover_and_subtitles_menu_hold_controls_open(self):
+        from limegrove.playback import PlaybackStatus, Track
+
+        player = self.window.player
+        self.window.show_player()
+        self.wait_for(player.subtitles.get_mapped)
+        with (
+            patch.object(self.window, "is_fullscreen", return_value=True),
+            patch.object(player.controls_pointer, "contains_pointer", return_value=True) as hover,
+            patch.object(player.engine, "select_subtitle") as select,
+            patch("limegrove.player_view._PLAYER_IDLE_MS", 50),
+        ):
+            player.fullscreen_changed()
+            player.refresh_tracks(PlaybackStatus(subtitle_tracks=(Track(1, "English"),)))
+            self.assertFalse(player._controls_hide_source)
+            player.hide_controls_if_idle()
+            self.assertFalse(player.controls.has_css_class("controls-hidden"))
+            self.assertIsNone(self.window.get_cursor())
+
+            player.subtitles.popup()
+            popover = player.subtitles.get_popover()
+            self.wait_for(popover.get_mapped)
+            hover.return_value = False
+            player.controls_pointer.notify("contains-pointer")
+            self.assertFalse(player._controls_hide_source)
+            player.hide_controls_if_idle()
+            self.assertTrue(player.controls.get_visible())
+            self.assertIsNone(self.window.get_cursor())
+
+            english = next(
+                widget
+                for widget in self.widgets(popover)
+                if isinstance(widget, self.Gtk.CheckButton) and widget.get_label() == "English"
+            )
+            english.activate()
+            select.assert_called_once_with(1)
+            self.wait_for(lambda: not player.controls.get_visible())
+            self.assertEqual(self.window.get_cursor().get_name(), "none")
+
+    def test_fullscreen_controls_keep_light_foreground_in_both_themes(self):
+        from limegrove.playback import PlaybackStatus
+
+        player = self.window.player
+        self.window.show_player()
+        self.wait_for(player.pause_button.get_mapped)
+        player.active = True
+        styles = self.Adw.StyleManager.get_default()
+        self.addCleanup(styles.set_color_scheme, styles.get_color_scheme())
+        with (
+            patch.object(self.window, "is_fullscreen", return_value=True),
+            patch.object(player, "inhibit"),
+        ):
+            player.fullscreen_changed()
+            for theme in (self.Adw.ColorScheme.FORCE_LIGHT, self.Adw.ColorScheme.FORCE_DARK):
+                with self.subTest(theme=theme):
+                    styles.set_color_scheme(theme)
+                    for paused in (False, True):
+                        player.update(PlaybackStatus(width=320, paused=paused))
+                        icon = player.pause_button.get_child().get_color()
+                        time = player.time_label.get_color()
+                        self.assertGreater(min(icon.red, icon.green, icon.blue, icon.alpha), 0.8)
+                        self.assertGreater(min(time.red, time.green, time.blue, time.alpha), 0.8)
+
+        styles.set_color_scheme(self.Adw.ColorScheme.FORCE_LIGHT)
+        player.fullscreen_changed()
+        self.assertLess(player.pause_button.get_child().get_color().red, 0.5)
+
     def test_fullscreen_controls_reveal_and_hide_without_opacity_on_video(self):
         from gi.repository import GLib, Gtk
 
