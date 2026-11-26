@@ -2,10 +2,10 @@
 
 import os
 import re
-import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, replace
+from math import ceil
 from pathlib import Path
 
 import gi
@@ -19,7 +19,6 @@ from .iso_bmff import (
     inspect_hevc_initialization,
 )
 from .manifests import MAX_MANIFEST_BYTES, ManifestError, ManifestReport, inspect_dash_playback
-from .subtitles import to_webvtt
 
 gi.require_version("Gst", "1.0")
 gi.require_version("GstVideo", "1.0")
@@ -29,44 +28,6 @@ from gi.repository import GLib, Gst, GstVideo  # noqa: E402
 _VIDEO_IDLE_TIMEOUT = 30.0
 _EOS_TOLERANCE = 2.0
 _EOS_GRACE = 1.0
-
-
-@dataclass(frozen=True)
-class SubtitleSidecar:
-    data: bytes
-    extension: str
-
-
-def prepare_subtitle_sidecar(payload: bytes) -> SubtitleSidecar:
-    webvtt = to_webvtt(payload)
-    fallback = SubtitleSidecar(webvtt, "vtt")
-    # A loose text parser can receive NOT_LINKED when playbin enters silent
-    # subtitle passthrough. A seekable Matroska text track tolerates that transition.
-    try:
-        with tempfile.TemporaryDirectory(prefix="limegrove-subtitle-mux-") as directory:
-            path = Path(directory) / "captions.mks"
-            pipeline = Gst.parse_launch(
-                'appsrc name=source caps="application/x-subtitle-vtt,parsed=(boolean)false" '
-                "! subparse ! matroskamux offset-to-zero=false ! filesink name=target sync=false"
-            )
-            pipeline.get_by_name("target").set_property("location", str(path))
-            source = pipeline.get_by_name("source")
-            try:
-                if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-                    return fallback
-                if source.emit("push-buffer", Gst.Buffer.new_wrapped(webvtt)) != Gst.FlowReturn.OK:
-                    return fallback
-                source.emit("end-of-stream")
-                message = pipeline.get_bus().timed_pop_filtered(
-                    3 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR
-                )
-                if message is None or message.type != Gst.MessageType.EOS:
-                    return fallback
-            finally:
-                pipeline.set_state(Gst.State.NULL)
-            return SubtitleSidecar(path.read_bytes(), "mks")
-    except GLib.Error, OSError:
-        return fallback
 
 
 def _hls_subtitle_label(stream_id, upstream_id):
@@ -93,6 +54,9 @@ class Track:
     index: int
     label: str
     identity: tuple[str, str] | None = None
+
+
+PROGRAMME_CAPTIONS = Track(-1, "Programme Captions", ("programme captions", ""))
 
 
 def _track_identity(name, language):
@@ -173,6 +137,7 @@ class PlaybackEngine:
         self._start = 0.0
         self._seek_pending = False
         self.on_seeked = None
+        self.on_caption = None
         self._initial_preroll = True
         self._streams = []
         self._hls_demuxer = None
@@ -190,9 +155,10 @@ class PlaybackEngine:
         self._subtitle_overlay = None
         self._live = False
         self._live_channel = False
-        self._subtitle_directory = None
-        self._subtitle_uri = None
         self._subtitle_sidecar = None
+        self._sidecar_selected = False
+        self._caption_text = ""
+        self._caption_timer = None
 
     def play(
         self, url, *, start=0.0, subtitle_sidecar=None, vulkan_sdr=False, paused=False, live=False
@@ -233,20 +199,10 @@ class PlaybackEngine:
             self._tone_map = tone_map
         player.set_property("volume", self._volume)
         player.set_property("uri", url)
-        if subtitle_sidecar is not None:
-            try:
-                self._subtitle_directory = tempfile.TemporaryDirectory(
-                    prefix="limegrove-subtitles-"
-                )
-                path = (
-                    Path(self._subtitle_directory.name) / f"captions.{subtitle_sidecar.extension}"
-                )
-                path.write_bytes(subtitle_sidecar.data)
-                self._subtitle_uri = path.as_uri()
-                self._subtitle_sidecar = subtitle_sidecar
-                player.set_property("suburi", self._subtitle_uri)
-            except OSError:
-                pass
+        self._subtitle_sidecar = subtitle_sidecar
+        self._sidecar_selected = (
+            subtitle_sidecar is not None and Gst.StreamType.TEXT not in self._track_choices
+        )
         self._picture.set_paintable(sink.get_property("paintable"))
         self._bus = player.get_bus()
         self._bus.add_signal_watch()
@@ -276,35 +232,21 @@ class PlaybackEngine:
             return Gst.ElementFactory.make("limegrovehlgtonemap")
         return None
 
-    def _is_sidecar_source(self, source):
-        if self._subtitle_uri is None:
-            return False
-        # uridecodebin3 can put the main URI in error details from either source.
-        while isinstance(source, Gst.Element) and source != self._player:
-            if source.find_property("uri") and source.get_property("uri") == self._subtitle_uri:
-                return True
-            source = source.get_parent()
-        return False
-
-    def _retry_without_optional_component(self, source):
-        if source is None:
-            return False
-        use_tone_map = self._tone_map is not None
-        subtitles = self._subtitle_sidecar
-        if use_tone_map and (source == self._tone_map or source.has_as_ancestor(self._tone_map)):
-            use_tone_map = False
-        elif self._is_sidecar_source(source):
-            subtitles = None
-        else:
+    def _retry_without_tone_map(self, source):
+        if (
+            self._tone_map is None
+            or source is None
+            or not (source == self._tone_map or source.has_as_ancestor(self._tone_map))
+        ):
             return False
         start = 0.0 if self._live or self._live_channel else self._status.position or self._start
         try:
             self._start_playback(
                 self._url,
                 start=start,
-                subtitle_sidecar=subtitles,
+                subtitle_sidecar=self._subtitle_sidecar,
                 paused=self._status.paused,
-                use_tone_map=use_tone_map,
+                use_tone_map=False,
                 live=self._live_channel,
             )
         except PlaybackError as error:
@@ -325,11 +267,9 @@ class PlaybackEngine:
             self._player = None
             self._sink = None
             self._picture.set_paintable(None)
-        if self._subtitle_directory is not None:
-            self._subtitle_directory.cleanup()
-            self._subtitle_directory = None
-        self._subtitle_uri = None
         self._subtitle_sidecar = None
+        self._sidecar_selected = False
+        self._refresh_caption()
         self._tone_map = None
         self._url = None
         self._subtitle_overlay = None
@@ -355,6 +295,7 @@ class PlaybackEngine:
         if self._player:
             self._player.set_state(Gst.State.PAUSED)
             self._update(paused=True)
+            self._refresh_caption()
 
     def resume(self):
         if self._player:
@@ -364,6 +305,7 @@ class PlaybackEngine:
             if self._status.paused:
                 self._delivery_start = None
                 self._update(paused=False, delivery=None)
+                self._refresh_caption()
 
     def seek(self, seconds):
         if not self._player:
@@ -378,6 +320,7 @@ class PlaybackEngine:
             self._last_video_activity = time.monotonic()
             self._delivery_start = None
             self._update(seeking=True, delivery=None)
+            self._refresh_caption()
         return accepted
 
     def set_volume(self, value):
@@ -392,20 +335,48 @@ class PlaybackEngine:
     def select_subtitle(self, index):
         if self._player is None:
             return
-        if index is not None:
-            tracks = self._status.subtitle_tracks
-            # An external subtitle can be rendering through the overlay even
-            # when playbin3 omits its ID from the selected-streams message.
-            existing_overlay = (
-                self._subtitle_overlay is not None and len(tracks) == 1 and index == tracks[0].index
-            )
-            if not existing_overlay and not self._select(Gst.StreamType.TEXT, index):
-                return
+        sidecar = index == PROGRAMME_CAPTIONS.index
+        if sidecar and self._subtitle_sidecar is None:
+            return
+        if index is not None and not sidecar and not self._select(Gst.StreamType.TEXT, index):
+            return
         self._remember_track(Gst.StreamType.TEXT, self._status.subtitle_tracks, index)
+        self._sidecar_selected = sidecar
         self._show_subtitles = index is not None
         if self._subtitle_overlay is not None:
             self._sync_subtitle_visibility(self._subtitle_overlay)
         self._update_selected_tracks()
+
+    def _refresh_caption(self):
+        if self._caption_timer is not None:
+            GLib.source_remove(self._caption_timer)
+            self._caption_timer = None
+        text = ""
+        delay = None
+        if (
+            self._status.subtitle_index == PROGRAMME_CAPTIONS.index
+            and self._subtitle_sidecar is not None
+            and not (self._status.seeking or self._initial_preroll)
+        ):
+            valid, position = self._player.query_position(Gst.Format.TIME)
+            if valid and position >= 0:
+                seconds = position / Gst.SECOND
+                text, boundary = self._subtitle_sidecar.at(seconds)
+                if boundary is not None:
+                    delay = max(10, min(60_000, ceil((boundary - seconds) * 1000)))
+            else:
+                delay = 100
+        if text != self._caption_text:
+            self._caption_text = text
+            if self.on_caption is not None:
+                self.on_caption(text)
+        if delay is not None and not (self._status.paused or self._status.buffering):
+            self._caption_timer = GLib.timeout_add(delay, self._caption_boundary)
+
+    def _caption_boundary(self):
+        self._caption_timer = None
+        self._refresh_caption()
+        return GLib.SOURCE_REMOVE
 
     def clear_track_choices(self):
         self._track_choices.clear()
@@ -539,7 +510,7 @@ class PlaybackEngine:
 
     def _sync_subtitle_visibility(self, element, *_args):
         # Playsink can re-enable its overlay when the stream collection changes.
-        visible = self._subtitles_visible()
+        visible = self._subtitles_visible() and not self._sidecar_selected
         if element is self._subtitle_overlay and element.get_property("silent") == visible:
             element.set_property("silent", not visible)
 
@@ -636,7 +607,11 @@ class PlaybackEngine:
                 Track(index, label, identity)
                 for (index, *_), label, identity in zip(audio, labels, identities, strict=True)
             ),
-            subtitle_tracks=tuple(subtitles),
+            subtitle_tracks=(
+                (PROGRAMME_CAPTIONS, *subtitles)
+                if self._subtitle_sidecar is not None
+                else tuple(subtitles)
+            ),
         )
         self._restore_track_choices()
         self._update_selected_tracks()
@@ -658,6 +633,10 @@ class PlaybackEngine:
                 continue
             match = _matching_track(tracks, self._track_choices[kind])
             if match is None:
+                continue
+            if kind == Gst.StreamType.TEXT and match.index == PROGRAMME_CAPTIONS.index:
+                self._sidecar_selected = True
+                self._pending_tracks.discard(kind)
                 continue
             stream_id = self._streams[match.index].get_stream_id()
             if stream_id in self._selected:
@@ -704,18 +683,20 @@ class PlaybackEngine:
         }
         subtitle_index = None
         if self._subtitles_visible():
-            subtitle_index = indices.get(Gst.StreamType.TEXT)
-            tracks = self._status.subtitle_tracks
-            if subtitle_index is None and len(tracks) == 1 and self._subtitle_overlay is not None:
-                subtitle_index = tracks[0].index
+            subtitle_index = (
+                PROGRAMME_CAPTIONS.index
+                if self._sidecar_selected
+                else indices.get(Gst.StreamType.TEXT)
+            )
         self._update(audio_index=indices.get(Gst.StreamType.AUDIO), subtitle_index=subtitle_index)
+        self._refresh_caption()
 
     def _message(self, bus, message):
         if bus != self._bus:
             return
         kind = message.type
         if kind == Gst.MessageType.ERROR:
-            if self._retry_without_optional_component(message.src):
+            if self._retry_without_tone_map(message.src):
                 return
             error, _debug = message.parse_error()
             details = message.parse_error_details()
@@ -746,6 +727,7 @@ class PlaybackEngine:
                 )
                 if seconds is not None and self.on_seeked:
                     self.on_seeked(seconds)
+            self._refresh_caption()
         elif kind == Gst.MessageType.BUFFERING and not self._live:
             buffering = message.parse_buffering() < 100
             if buffering != self._status.buffering:
@@ -753,6 +735,7 @@ class PlaybackEngine:
                     self._player.set_state(Gst.State.PAUSED if buffering else Gst.State.PLAYING)
                 self._delivery_start = None
                 self._update(buffering=buffering, delivery=None)
+                self._refresh_caption()
         elif kind == Gst.MessageType.STREAM_COLLECTION:
             self._collect_tracks(message.parse_stream_collection())
         elif kind == Gst.MessageType.STREAMS_SELECTED:

@@ -1,6 +1,6 @@
 import unittest
 
-from limegrove.subtitles import SubtitleError, to_webvtt
+from limegrove.subtitles import SubtitleError, parse_captions, to_webvtt
 
 
 class SubtitleTest(unittest.TestCase):
@@ -28,6 +28,20 @@ class SubtitleTest(unittest.TestCase):
         self.assertEqual(to_webvtt(vtt), vtt)
         with self.assertRaises(SubtitleError):
             to_webvtt(b"WEBVTT\r\nNo timing\r\n")
+
+    def test_caption_timeline_handles_overlaps_gaps_and_backward_seeks(self):
+        captions = parse_captions(
+            b"WEBVTT\r\n\r\n"
+            b"cue-1\r\n00:01.000 --> 00:03.500 line:10%\r\n<c.voice>One &amp; two</c>\r\n\r\n"
+            b"00:02.000 --> 00:02.500\r\nThree\r\n\r\n"
+            b"00:05.000 --> 00:07.000\r\nLast line\r\n"
+        )
+        self.assertEqual(captions.at(0), ("", 1))
+        self.assertEqual(captions.at(1), ("One & two", 2))
+        self.assertEqual(captions.at(2.25), ("One & two\nThree", 2.5))
+        self.assertEqual(captions.at(3.5), ("", 5))
+        self.assertEqual(captions.at(7), ("", None))
+        self.assertEqual(captions.at(1.5), ("One & two", 2))
 
     def test_rejects_entities_and_invalid_timing(self):
         for payload in (

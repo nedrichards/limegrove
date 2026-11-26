@@ -17,8 +17,9 @@ from . import APP_ID  # noqa: E402
 from .bbc import RED_BUTTON, BBCClient, BBCError, Programme, parse_pid  # noqa: E402
 from .capabilities import detect_video_capabilities  # noqa: E402
 from .identity_store import UHDIdentityStore  # noqa: E402
-from .playback import prepare_subtitle_sidecar, vulkan_sdr_requested  # noqa: E402
+from .playback import vulkan_sdr_requested  # noqa: E402
 from .storage import State  # noqa: E402
+from .subtitles import SubtitleError, parse_captions  # noqa: E402
 
 APP_VERSION = Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
 
@@ -81,6 +82,13 @@ button.detail-action, menubutton.detail-action > button {
 }
 .background-playback { padding: 6px 12px; }
 .player-video { background: black; }
+.programme-captions {
+  background: black;
+  color: white;
+  min-height: 3.3em;
+  padding: 4px 16px;
+  font-size: 1.2em;
+}
 .player-controls { padding: 8px 12px 12px; }
 .player-controls { transition: opacity 180ms ease; }
 .player-controls.controls-hidden { opacity: 0; }
@@ -1281,8 +1289,6 @@ class MainWindow(Adw.ApplicationWindow):
         preserve_tracks=False,
         standard_after_uhd_failure=False,
     ):
-        from .subtitles import SubtitleError
-
         self.play_generation += 1
         generation = self.play_generation
 
@@ -1297,7 +1303,7 @@ class MainWindow(Adw.ApplicationWindow):
             subtitle = None
             for url in result.subtitles[:2]:
                 try:
-                    subtitle = prepare_subtitle_sidecar(self.client.fetch_manifest(url))
+                    subtitle = parse_captions(self.client.fetch_manifest(url))
                     break
                 except BBCError, SubtitleError:
                     continue

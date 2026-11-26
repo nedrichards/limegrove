@@ -603,6 +603,80 @@ class GTKTest(unittest.TestCase):
             self.wait_for(lambda: not player.controls.get_visible())
             self.assertEqual(self.window.get_cursor().get_name(), "none")
 
+    def test_programme_captions_have_a_separate_text_strip(self):
+        from limegrove.playback import PROGRAMME_CAPTIONS, PlaybackStatus
+
+        player = self.window.player
+        self.window.show_player()
+        player.prepare("Caption fixture", self.client.episode, ())
+        player.active = True
+        selected = PlaybackStatus(
+            width=320,
+            subtitle_tracks=(PROGRAMME_CAPTIONS,),
+            subtitle_index=PROGRAMME_CAPTIONS.index,
+        )
+        with patch.object(player, "inhibit"):
+            player.update(selected)
+            player.engine.on_caption("First line\nSecond line")
+            self.wait_for(player.captions_label.get_mapped)
+            self.assertEqual(
+                player.captions_label.get_text().splitlines(), ["First line", "Second line"]
+            )
+            self.assertEqual(player.captions_label.get_layout().get_line_count(), 2)
+            self.assertIs(player.toolbar.get_content(), player.video)
+            self.assertTrue(player.captions_label.is_ancestor(player.toolbar))
+            self.assertFalse(player.captions_label.is_ancestor(player.video))
+            self.assertIs(player.video.get_child().get_child(), player.picture)
+            player.engine.on_caption("")
+            self.assertTrue(player.captions_label.get_visible())
+            player.update(replace(selected, subtitle_index=None))
+            self.assertFalse(player.captions_label.get_visible())
+
+    def test_fullscreen_caption_reflow_keeps_pause_inside_the_window(self):
+        from gi.repository import Gdk
+
+        from limegrove.playback import PROGRAMME_CAPTIONS, PlaybackStatus
+
+        player = self.window.player
+        self.window.set_default_size(360, 360)
+        self.window.show_player()
+        self.wait_for(lambda: player.pause_button.get_mapped() and self.window.get_width() == 360)
+        player.prepare("Caption fixture", self.client.episode, ())
+        player.active = True
+        frame = Gdk.MemoryTexture.new(
+            320, 180, Gdk.MemoryFormat.R8G8B8A8, self.GLib.Bytes.new(bytes(320 * 180 * 4)), 320 * 4
+        )
+        player.picture.set_paintable(frame)
+        with (
+            patch.object(self.window, "is_fullscreen", return_value=True),
+            patch.object(player, "inhibit"),
+            patch("limegrove.player_view._PLAYER_IDLE_MS", 3000),
+        ):
+            player.fullscreen_changed()
+            player.update(
+                PlaybackStatus(
+                    width=1920,
+                    height=1080,
+                    subtitle_tracks=(PROGRAMME_CAPTIONS,),
+                    subtitle_index=PROGRAMME_CAPTIONS.index,
+                )
+            )
+            player.engine.on_caption("\n".join(["A long caption line"] * 60))
+            self.window.allocate(360, 360, -1, None)
+            valid, controls = player.controls.compute_bounds(self.window)
+            self.assertTrue(valid)
+            self.assertLessEqual(controls.get_y() + controls.get_height(), 360)
+            valid, captions = player.captions_label.compute_bounds(self.window)
+            self.assertTrue(valid)
+            self.assertGreater(captions.get_height(), 0)
+            self.assertLess(captions.get_y() + captions.get_height(), controls.get_y())
+            self.assertLessEqual(player.captions_label.get_layout().get_line_count(), 4)
+            valid, pause = player.pause_button.compute_bounds(self.window)
+            self.assertTrue(valid)
+            self.assertTrue(player.pause_button.get_sensitive())
+            self.assertGreater(pause.get_height(), 0)
+            self.assertLessEqual(pause.get_y() + pause.get_height(), 360)
+
     def test_fullscreen_controls_keep_light_foreground_in_both_themes(self):
         from limegrove.playback import PlaybackStatus
 

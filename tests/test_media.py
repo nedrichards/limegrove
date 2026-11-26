@@ -143,7 +143,7 @@ class MediaTest(unittest.TestCase):
         observe=None,
         expected_error=None,
     ):
-        from limegrove.playback import prepare_subtitle_sidecar
+        from limegrove.subtitles import parse_captions
 
         loop = self.GLib.MainLoop()
         picture = self.Gtk.Picture()
@@ -213,7 +213,7 @@ class MediaTest(unittest.TestCase):
         engine.play(
             f"{base}/{filename}",
             start=start,
-            subtitle_sidecar=prepare_subtitle_sidecar(subtitle) if subtitle else None,
+            subtitle_sidecar=parse_captions(subtitle) if subtitle else None,
             live=live,
         )
 
@@ -289,6 +289,8 @@ class MediaTest(unittest.TestCase):
         return high, low
 
     def test_hls_avc_1080p_25_with_ttml(self):
+        from limegrove.playback import PROGRAMME_CAPTIONS
+
         self._generate(
             "1920x1080",
             25,
@@ -307,28 +309,28 @@ class MediaTest(unittest.TestCase):
             ],
             ["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "avc.m3u8"],
         )
-        cues = "".join(
-            f"<p begin='{time}ms' dur='20ms'>External test caption at {time} ms</p>"
-            for time in range(100, 3900, 20)
-        )
-        caption = f"<tt><body><div>{cues}</div></body></tt>".encode()
-        samples = []
+        caption = b"""<tt><body><div>
+        <p begin="0.9s" end="2s">First caption</p>
+        <p begin="2.15s" end="3.9s">Second caption</p>
+        </div></body></tt>"""
+        texts = []
+        selection = []
 
         def check_captions(engine, status):
-            if (
-                not status.rendered
-                or not status.subtitle_tracks
-                or len(samples) == 3
-                or (samples and status.rendered <= samples[-1][0])
-            ):
+            if not status.rendered or not status.subtitle_tracks:
                 return
-            self.assertEqual(engine._subtitle_sidecar.extension, "mks")
-            overlay = engine._player.get_by_name("suboverlay")
-            visible = overlay is not None and not overlay.get_property("silent")
-            samples.append((status.rendered, status.subtitle_index, visible))
-            if len(samples) < 3:
-                index = status.subtitle_tracks[0].index if len(samples) == 1 else None
-                self.GLib.idle_add(engine.select_subtitle, index)
+            if not selection or selection[-1] != status.subtitle_index:
+                selection.append(status.subtitle_index)
+            if len(selection) == 1 and engine.on_caption is None:
+                self.assertIsNone(engine._player.get_property("suburi"))
+
+                def caption_changed(text):
+                    texts.append(text)
+                    if text == "Second caption":
+                        self.GLib.idle_add(engine.select_subtitle, None)
+
+                engine.on_caption = caption_changed
+                self.GLib.idle_add(engine.select_subtitle, PROGRAMME_CAPTIONS.index)
 
         with patch.dict(os.environ, {"LIMEGROVE_VULKAN_SDR": "1"}):
             status = self._play(
@@ -339,64 +341,8 @@ class MediaTest(unittest.TestCase):
                 observe=check_captions,
             )
         self.assertFalse(status.tone_mapped, status)
-        self.assertEqual(
-            [(index is not None, visible) for _, index, visible in samples],
-            [(False, False), (True, True), (False, False)],
-            samples,
-        )
-
-    def test_external_subtitle_error_retries_the_same_video(self):
-        from limegrove.playback import Gst
-
-        self._generate(
-            "320x180",
-            25,
-            "libx264",
-            [
-                "-bsf:v",
-                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
-            ],
-            ["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "sidecar.m3u8"],
-        )
-        injected = []
-
-        def fail_sidecar(engine, status):
-            if injected or not (status.rendered and status.subtitle_tracks):
-                return
-            iterator = engine._player.iterate_recurse()
-            while (pair := iterator.next())[0] == Gst.IteratorResult.OK:
-                source = pair[1]
-                if (
-                    source.find_property("uri")
-                    and source.get_property("uri") == engine._subtitle_uri
-                ):
-                    error = self.GLib.Error.new_literal(
-                        Gst.StreamError.quark(),
-                        "External subtitle test error",
-                        Gst.StreamError.FAILED,
-                    )
-                    injected.append(source.post_message(Gst.Message.new_error(source, error, None)))
-                    return
-
-        with patch.object(
-            self.engine_type,
-            "_start_playback",
-            autospec=True,
-            side_effect=self.engine_type._start_playback,
-        ) as start:
-            status = self._play(
-                "sidecar.m3u8",
-                (320, 180, "video/x-h264", "bt709", 25.0),
-                b"<tt><body><p begin='0s' end='3s'>Test</p></body></tt>",
-                observe=fail_sidecar,
-            )
-        self.assertEqual(injected, [True])
-        self.assertEqual(start.call_count, 2)
-        first, retry = start.call_args_list
-        self.assertEqual(retry.args[1], first.args[1])
-        self.assertIsNotNone(first.kwargs["subtitle_sidecar"])
-        self.assertIsNone(retry.kwargs["subtitle_sidecar"])
-        self.assertFalse(status.subtitle_tracks)
+        self.assertEqual(selection, [None, PROGRAMME_CAPTIONS.index, None])
+        self.assertEqual(texts, ["First caption", "", "Second caption", ""])
 
     def test_hls_webvtt_selects_named_renditions_and_finishes_after_switching(self):
         from limegrove.playback import Gst

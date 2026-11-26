@@ -6,12 +6,12 @@ from dataclasses import dataclass, replace
 from functools import partial
 from itertools import chain, pairwise
 
-from gi.repository import Adw, Gdk, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
 from .bbc import PID, Playback, UHDFallback
 from .manifests import Protection
 from .mpris import MediaControls
-from .playback import PlaybackEngine, PlaybackError, PlaybackStatus
+from .playback import PROGRAMME_CAPTIONS, PlaybackEngine, PlaybackError, PlaybackStatus
 from .ui import clear, copy, icon_button, notice
 
 _SELECTOR_NAMES = {
@@ -27,6 +27,7 @@ _UHD_FALLBACK_REASONS = {
 }
 _PLAYER_IDLE_MS = 1000
 _FULLSCREEN_CONTROLS_FADE_MS = 180
+_CAPTION_MAX_LINES = 4
 
 
 def _diagnostic_token(value, pattern=r"[A-Za-z0-9_-]{1,48}"):
@@ -126,6 +127,16 @@ class PlayerView:
         )
         self.picture.add_css_class("player-video")
         self.engine = PlaybackEngine(self.picture, self.update, self.finished)
+        self.captions_label = Gtk.Label(
+            visible=False,
+            wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            justify=Gtk.Justification.CENTER,
+            lines=_CAPTION_MAX_LINES,
+            ellipsize=Pango.EllipsizeMode.END,
+        )
+        self.captions_label.add_css_class("programme-captions")
+        self.engine.on_caption = self.show_caption
         self.media_controls = MediaControls(
             self.engine,
             present=self.raise_window,
@@ -175,6 +186,7 @@ class PlayerView:
         )
         self.toolbar = Adw.ToolbarView(content=self.video)
         self.toolbar.add_top_bar(self.header)
+        self.toolbar.add_top_bar(self.captions_label)
 
         controls = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -249,6 +261,15 @@ class PlayerView:
         self.window.present()
         if self.active:
             self.window.show_player()
+
+    def show_caption(self, text):
+        lines = text.splitlines()
+        if len(lines) > _CAPTION_MAX_LINES:
+            # GTK can measure the label before wrapping or ellipsizing it.
+            lines = lines[:_CAPTION_MAX_LINES]
+            lines[-1] += "…"
+        # A single paragraph lets Pango cap the combined height after wrapping.
+        self.captions_label.set_text("\u2028".join(lines))
 
     def prepare(self, title, item, episodes, *, preserve_tracks=False):
         self.stop()
@@ -412,6 +433,7 @@ class PlayerView:
         self.window_presentation.reset()
         self.refresh_skip()
         self.engine.stop()
+        self.captions_label.set_visible(False)
         self.media_controls.update(None, None)
         self.inhibit(False)
         self.pause_button.set_sensitive(False)
@@ -500,6 +522,7 @@ class PlayerView:
         self.status = status
         if not self.active:
             return
+        self.captions_label.set_visible(status.subtitle_index == PROGRAMME_CAPTIONS.index)
         self.update_window_presentation(status)
         self.media_controls.update(status, self.title, seekable=self.item is not None)
         self.inhibit(not status.paused and not status.error)

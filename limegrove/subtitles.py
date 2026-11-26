@@ -1,8 +1,11 @@
-"""Convert ordinary BBC-style TTML captions to WebVTT."""
+"""Read timed cues from BBC-style TTML and WebVTT captions."""
 
 import re
+from bisect import bisect_right
+from dataclasses import dataclass
 from fractions import Fraction
-from html import escape
+from html import escape, unescape
+from itertools import accumulate
 from xml.etree import ElementTree
 
 _MAX_BYTES = 1024 * 1024
@@ -13,11 +16,56 @@ _VTT_CUE = re.compile(
     rf"(?m)^[ \t]*{_VTT_TIMESTAMP}[ \t]+-->[ \t]+{_VTT_TIMESTAMP}"
     r"(?:[ \t]+[^\r\n]*)?\r?\n[^\r\n]+"
 )
+_VTT_TIMING = re.compile(
+    rf"(?m)^[ \t]*({_VTT_TIMESTAMP})[ \t]+-->[ \t]+({_VTT_TIMESTAMP})(?:[ \t]+[^\n]*)?$"
+)
 _OFFSET = re.compile(r"(\d{1,8}(?:\.\d{1,6})?)(ms|h|m|s|f|t)")
 
 
 class SubtitleError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class CaptionTimeline:
+    starts: tuple[float, ...]
+    ends: tuple[float, ...]
+    latest_ends: tuple[float, ...]
+    texts: tuple[str, ...]
+
+    def at(self, position: float) -> tuple[str, float | None]:
+        first = bisect_right(self.latest_ends, position)
+        following = bisect_right(self.starts, position)
+        active = [index for index in range(first, following) if position < self.ends[index]]
+        boundary = min((self.ends[index] for index in active), default=None)
+        if following < len(self.starts):
+            next_start = self.starts[following]
+            boundary = next_start if boundary is None else min(boundary, next_start)
+        return "\n".join(dict.fromkeys(self.texts[index] for index in active)), boundary
+
+
+def parse_captions(payload: bytes) -> CaptionTimeline:
+    document = to_webvtt(payload).decode().replace("\r\n", "\n")
+    cues = []
+    for block in re.split(r"\n[ \t]*\n", document):
+        timing = _VTT_TIMING.search(block)
+        if timing is None or block.startswith(("WEBVTT", "NOTE ", "NOTE\n", "STYLE\n", "REGION\n")):
+            continue
+        times = []
+        for stamp in timing.groups():
+            seconds = 0.0
+            for part in stamp.split(":"):
+                seconds = seconds * 60 + float(part)
+            times.append(seconds)
+        start, end = times
+        text = unescape(re.sub(r"<[^>\n]*>", "", block[timing.end() :])).strip()
+        if text and start < end:
+            cues.append((start, end, text))
+    if not cues:
+        raise SubtitleError("No supported timed cues found.")
+    cues.sort(key=lambda cue: cue[0])
+    starts, ends, texts = zip(*cues, strict=True)
+    return CaptionTimeline(starts, ends, tuple(accumulate(ends, max)), texts)
 
 
 def _time(value, frame_rate, subframe_rate, tick_rate):
