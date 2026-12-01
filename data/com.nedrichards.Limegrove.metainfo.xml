@@ -20,6 +20,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-01">
+      <description>
+        <p>Fullscreen controls restore keyboard focus with Tab after hiding. The Live grid has more space around channel badges, and Limegrove has a new television icon.</p>
+      </description>
+    </release>
     <release version="0.1.0" type="development" date="2026-11-20"/>
   </releases>
 </component>
