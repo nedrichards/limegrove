@@ -339,7 +339,7 @@ class PlayerView:
                     candidate.url,
                     start=self.stream_start,
                     subtitle_sidecar=self.captions,
-                    vulkan_sdr=self.window.state.vulkan_sdr(),
+                    vulkan_sdr=self.window.vulkan_sdr,
                     paused=paused,
                     live=self.item is None,
                 )
@@ -460,13 +460,14 @@ class PlayerView:
             return
         now = time.monotonic()
         if force or now - self.last_checkpoint >= 6:
-            self.window.state.record_progress(
+            args = (
                 self.item.pid,
                 self.title,
                 self.status.position,
                 self.status.duration,
                 self.item.image_url,
             )
+            self.window.state_job(lambda state: state.record_progress(*args))
             self.last_checkpoint = now
 
     def finished(self, ended):
@@ -493,20 +494,41 @@ class PlayerView:
             return
         self.media_controls.update(None, None)
         self.active = False
-        if self.item:
-            self.window.state.clear_progress(self.item.pid)
-        if self.item and self.window.state.autoplay_next():
-            same_series = [
-                episode
-                for episode in self.episodes
-                if (episode.series_id or episode.series_title)
-                == (self.item.series_id or self.item.series_title)
-            ]
-            for previous, upcoming in pairwise(same_series):
-                if previous.pid == self.item.pid:
-                    self.window.play_episode(upcoming, self.episodes)
-                    return
-        self.window.stop_playback()
+        if not self.item:
+            self.window.stop_playback()
+            return
+        item, episodes = self.item, self.episodes
+        generation = self.window.play_generation
+
+        def complete(state):
+            state.clear_progress(item.pid)
+            return state.autoplay_next()
+
+        def advance(autoplay):
+            if generation != self.window.play_generation:
+                return
+            if autoplay and (upcoming := self.next_episode(item, episodes)):
+                self.window.play_episode(upcoming, episodes)
+            else:
+                self.window.stop_playback()
+
+        def failed(_message):
+            self.window.toast("Couldn’t clear viewing progress.")
+            advance(False)
+
+        self.window.state_job(complete, advance, failed)
+
+    @staticmethod
+    def next_episode(item, episodes):
+        same_series = [
+            episode
+            for episode in episodes
+            if (episode.series_id or episode.series_title) == (item.series_id or item.series_title)
+        ]
+        for previous, upcoming in pairwise(same_series):
+            if previous.pid == item.pid:
+                return upcoming
+        return None
 
     def inhibit(self, need_inhibitor):
         app = self.window.get_application()

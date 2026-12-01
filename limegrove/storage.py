@@ -72,6 +72,9 @@ class State:
             for row in self._read("SELECT pid,title,image_url FROM saved ORDER BY updated DESC,pid")
         ]
 
+    def is_saved(self, pid):
+        return bool(self._read("SELECT 1 FROM saved WHERE pid=?", (pid,)))
+
     def record_progress(self, pid, title, position, duration, image_url=None):
         if not (math.isfinite(position) and math.isfinite(duration) and 0 < position < duration):
             return

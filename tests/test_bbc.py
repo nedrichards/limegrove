@@ -120,6 +120,7 @@ class BBCServiceTest(unittest.TestCase):
             (channel.id, channel.title, channel.event),
             ("red_button_one", "Red Button One", "Current Event"),
         )
+        self.assertEqual(channel.ends_at, now + timedelta(hours=1))
         self.assertTrue(self.transport.requests[-1].endswith("serviceId=red_button_one"))
         self.transport.replies["/schedules"]["items"].pop()
         self.assertEqual(self.client.live_specials(), ())
@@ -206,6 +207,23 @@ class BBCServiceTest(unittest.TestCase):
             self.client.programme(f"https://www.bbc.co.uk/iplayer/episodes/{EPISODE}"),
             episode,
         )
+
+    def test_episode_pages_publish_playable_entries_before_a_later_error(self):
+        first = self.transport.replies[f"/programmes/{PROGRAMME}/episodes"]["programme_episodes"]
+        playable = next(entry for entry in first["elements"] if entry["id"] == EPISODE)
+        first = {**first, "per_page": 1, "count": 2, "elements": [playable]}
+        on_partial = Mock()
+
+        def page(_pid, number):
+            if number == 1:
+                return first
+            self.assertEqual(on_partial.call_args.args[0][0].pid, EPISODE)
+            raise BBCError("A later page is unavailable.")
+
+        with patch.object(self.client, "_episode_page", side_effect=page):
+            with self.assertRaisesRegex(BBCError, "later page"):
+                self.client.episodes(PROGRAMME, on_partial=on_partial)
+        self.assertEqual(on_partial.call_args.args[0][0].pid, EPISODE)
 
     def test_collection_and_uhd_listing(self):
         results = self.transport.replies["/new-search"]["new_search"]["results"]

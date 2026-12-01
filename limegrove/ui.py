@@ -1,9 +1,11 @@
 """Native catalogue, discovery, and programme navigation."""
 
+from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from datetime import datetime
-from functools import lru_cache, partial
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from threading import Event
 
 import gi
 
@@ -184,7 +186,7 @@ def availability_text(iso_date):
 
 
 class MainWindow(Adw.ApplicationWindow):
-    def __init__(self, application, client, state, identity_store):
+    def __init__(self, application, client, state_factory, identity_store):
         super().__init__(
             application=application,
             default_width=1050,
@@ -193,7 +195,6 @@ class MainWindow(Adw.ApplicationWindow):
             height_request=360,
         )
         self.client = client
-        self.state = state
         self.identity_store = identity_store
         self.identity_saved = False
         self.identity_busy = False
@@ -203,8 +204,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.identity_cancellable = Gio.Cancellable()
         self.uhd_description = None
         self.work = ThreadPoolExecutor(max_workers=4, thread_name_prefix="catalogue")
+        self.search_work = ThreadPoolExecutor(max_workers=2, thread_name_prefix="search")
+        self.storage = ThreadPoolExecutor(max_workers=1, thread_name_prefix="state")
+        self.state_factory = state_factory
+        self._state = None
+        self.vulkan_sdr = True
         self.images = ThreadPoolExecutor(max_workers=4, thread_name_prefix="artwork")
-        self.artwork_bytes = lru_cache(maxsize=96)(lambda item: self.client.fetch_artwork(item))
+        self.artwork_cache = OrderedDict()
+        self.artwork_requests = {}
         self.closed = False
         self.play_generation = 0
         self.playback_open = False
@@ -213,7 +220,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.licence_controls = None
         self.confirmation_dialog = None
         self.pending_confirmation = None
-        self.continue_body = None
+        self.continue_entries = ()
+        self.saved_entries = None
+        self.live_specials_source = 0
+        self.live_specials_request = None
+        self.live_specials = ()
         self.compact_layout = False
         self.catalogue_grids = []
         self.loaded = set()
@@ -259,6 +270,18 @@ class MainWindow(Adw.ApplicationWindow):
                 scroll, self.browse_search = self.search_content(scroll, body, catalogue=catalogue)
                 body = catalogue
             self.bodies[key] = body
+            if key == "home":
+                self.continue_body = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=False
+                )
+                body.append(self.continue_body)
+                self.featured_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+                body.append(self.featured_body)
+            elif key == "live":
+                self.live_channels_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+                self.live_specials_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+                body.append(self.live_channels_body)
+                body.append(self.live_specials_body)
             self.stack.add_titled_with_icon(scroll, key, label, icon)
 
         toolbar = Adw.ToolbarView(content=self.stack)
@@ -270,7 +293,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.player = PlayerView(self)
         self.navigation.add(self.player.page)
-        self.player.page.connect("hiding", lambda _page: self.player.checkpoint(force=True))
+        self.player.page.connect("hiding", self.player_hiding)
         shell = Adw.ToolbarView(content=self.navigation, bottom_bar_style=Adw.ToolbarStyle.RAISED)
         shell.add_bottom_bar(self.background_playback_controls())
         self.overlay = Adw.ToastOverlay(child=shell)
@@ -282,11 +305,21 @@ class MainWindow(Adw.ApplicationWindow):
         self.identity_startup = self.change_uhd_identity(
             partial(self.identity_store.load, self.identity_cancellable)
         )
-        self.submit(
-            self.state.tv_licence_confirmed,
-            self.licence_loaded,
-            lambda _message: self.licence_loaded(False),
+
+        def state_loaded(result):
+            self.vulkan_sdr, confirmed = result
+            self.licence_loaded(confirmed)
+
+        def state_failed(message):
+            self.licence_loaded(False)
+            self.toast(message)
+
+        self.state_job(
+            lambda state: (state.vulkan_sdr(), state.tv_licence_confirmed()),
+            state_loaded,
+            state_failed,
         )
+        self.refresh_continue()
         self.section_changed()
 
     def install_actions(self):
@@ -305,10 +338,10 @@ class MainWindow(Adw.ApplicationWindow):
             if accelerators:
                 self.get_application().set_accels_for_action(f"win.{name}", accelerators)
 
-    def submit(self, job, success, failure, *, denied=None):
+    def submit(self, job, success, failure, *, denied=None, executor=None):
         if self.closed:
             return
-        result = self.work.submit(job)
+        result = (executor or self.work).submit(job)
 
         def done(future):
             def receive():
@@ -333,6 +366,19 @@ class MainWindow(Adw.ApplicationWindow):
         result.add_done_callback(done)
         return result
 
+    def state_job(self, job, success=None, failure=None):
+        def run():
+            if self._state is None:
+                self._state = self.state_factory()
+            return job(self._state)
+
+        return self.submit(
+            run,
+            success or (lambda _value: None),
+            failure or (lambda _message: self.toast("Couldn’t update local viewing data.")),
+            executor=self.storage,
+        )
+
     def toast(self, text):
         self.overlay.add_toast(Adw.Toast(title=text))
 
@@ -355,32 +401,76 @@ class MainWindow(Adw.ApplicationWindow):
         if not item.image_url and not item.uhd:
             return frame
 
-        picture_ref, placeholder_ref = picture.weak_ref(), placeholder.weak_ref()
+        key = None
 
-        def set_image(future):
-            try:
-                data = future.result()
-            except BBCError, CancelledError, AttributeError:
+        def show(texture):
+            picture.set_paintable(texture)
+            placeholder.set_visible(texture is None)
+
+        def unmapped(*_args):
+            nonlocal key
+            if key in self.artwork_requests:
+                future, listeners = self.artwork_requests[key]
+                listeners.discard(show)
+                if not listeners and future.cancel():
+                    del self.artwork_requests[key]
+            key = None
+
+        def mapped(*_args):
+            nonlocal key
+            if self.closed or not frame.get_mapped():
                 return
-            if not data:
+            pixels = width * frame.get_scale_factor()
+            requested = (item.image_url or item.pid, pixels)
+            if requested == key:
                 return
+            unmapped()
+            key = requested
+            if key in self.artwork_cache:
+                self.artwork_cache.move_to_end(key)
+                show(self.artwork_cache[key])
+            else:
+                self.request_artwork(key, item, pixels, show)
 
-            def receive():
-                paintable_view, icon = picture_ref(), placeholder_ref()
-                if not self.closed and paintable_view is not None and icon is not None:
-                    stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
-                    try:
-                        pixbuf = GdkPixbuf.Pixbuf.new_from_stream(stream, None)
-                    except GLib.Error:
-                        return GLib.SOURCE_REMOVE
-                    paintable_view.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
-                    icon.set_visible(False)
-                return GLib.SOURCE_REMOVE
-
-            GLib.idle_add(receive)
-
-        self.images.submit(self.artwork_bytes, item).add_done_callback(set_image)
+        frame.connect("map", mapped)
+        frame.connect("unmap", unmapped)
+        frame.connect("notify::scale-factor", mapped)
         return frame
+
+    def request_artwork(self, key, item, width, show):
+        if key in self.artwork_requests:
+            self.artwork_requests[key][1].add(show)
+            return
+
+        def decode():
+            data = self.client.fetch_artwork(item)
+            if not data:
+                return None
+            stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
+            return GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, width, -1, True, None)
+
+        future = self.images.submit(decode)
+        self.artwork_requests[key] = future, {show}
+
+        def receive():
+            request = self.artwork_requests.get(key)
+            if not self.closed and request is not None and request[0] is future:
+                _future, listeners = self.artwork_requests.pop(key)
+                try:
+                    pixbuf = future.result()
+                except BBCError, CancelledError, GLib.Error:
+                    pass
+                else:
+                    if pixbuf is not None:
+                        texture = Gdk.Texture.new_for_pixbuf(pixbuf)
+                        self.artwork_cache[key] = texture
+                        if len(self.artwork_cache) > 96:
+                            self.artwork_cache.popitem(last=False)
+                        for listener in listeners:
+                            listener(texture)
+            return GLib.SOURCE_REMOVE
+
+        future.add_done_callback(lambda _future: GLib.idle_add(receive))
 
     def card(self, item):
         panel = Gtk.Box(
@@ -450,7 +540,8 @@ class MainWindow(Adw.ApplicationWindow):
         scroll = box.get_ancestor(Gtk.ScrolledWindow)
         adjustment = scroll.get_vadjustment()
         page = box.get_ancestor(Adw.NavigationPage)
-        in_flight = False
+        pending = None
+        empty_pages = 0
         check_source = 0
         handlers = ()
         spinner = Adw.Spinner(halign=Gtk.Align.CENTER, visible=False)
@@ -464,8 +555,8 @@ class MainWindow(Adw.ApplicationWindow):
             return any(stack.get_item(i) is page for i in range(stack.get_n_items()))
 
         def failure(message):
-            nonlocal in_flight
-            in_flight = False
+            nonlocal pending
+            pending = None
             if current():
                 spinner.set_visible(False)
                 more.set_tooltip_text(message)
@@ -473,31 +564,43 @@ class MainWindow(Adw.ApplicationWindow):
                 more.set_visible(True)
 
         def loaded(result):
-            nonlocal next_page, in_flight
-            in_flight = False
+            nonlocal next_page, pending, empty_pages
+            pending = None
             if not current():
                 return
             entries, following = result
-            first = append(entries)
-            if first is None and following is not None:
-                failure("The BBC returned no additional programmes for this page.")
+            if following is not None and following <= next_page:
+                failure("The BBC returned a category page that did not advance.")
                 return
             next_page = following
+            first = append(entries)
+            empty_pages = empty_pages + 1 if first is None else 0
             if first is not None and more.has_focus():
                 first.grab_focus()
             spinner.set_visible(False)
-            more.set_visible(False)
+            more.set_visible(first is None and following is not None and empty_pages >= 8)
+            if more.get_visible():
+                more.set_tooltip_text("Continue past empty pages.")
+                more.set_sensitive(True)
+            elif following is not None:
+                queue_check()
+            elif following is None and not seen:
+                notice(box, "No Programmes", "Try another collection.", "video-x-generic-symbolic")
 
         def request(*_args):
-            nonlocal in_flight
-            if in_flight or next_page is None or not grid.get_mapped():
+            nonlocal pending
+            if pending is not None or next_page is None or not grid.get_mapped():
                 return
-            in_flight = True
             more.set_sensitive(False)
             spinner.set_visible(True)
-            self.submit(partial(load_page, next_page), loaded, failure)
+            pending = self.submit(partial(load_page, next_page), loaded, failure)
 
-        more = button("Load More", request)
+        def manual_request(*_args):
+            nonlocal empty_pages
+            empty_pages = 0
+            request()
+
+        more = button("Load More", manual_request)
         more.set_halign(Gtk.Align.CENTER)
         more.set_visible(False)
         box.append(more)
@@ -509,7 +612,6 @@ class MainWindow(Adw.ApplicationWindow):
             if (
                 not grid.get_mapped()
                 or self.navigation.get_visible_page() is not page
-                or grid.get_height() <= 0
                 or viewport <= 0
                 or adjustment.get_upper() - adjustment.get_value() - viewport > viewport / 2
             ):
@@ -534,12 +636,16 @@ class MainWindow(Adw.ApplicationWindow):
             queue_check()
 
         def unmapped(*_args):
-            nonlocal check_source
+            nonlocal check_source, pending
             for handler in handlers:
                 adjustment.disconnect(handler)
             if check_source:
                 GLib.source_remove(check_source)
                 check_source = 0
+            if pending is not None and pending.cancel():
+                pending = None
+                spinner.set_visible(False)
+                more.set_sensitive(True)
 
         grid.connect("map", mapped)
         grid.connect("unmap", unmapped)
@@ -561,6 +667,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def section_changed(self, *_args):
         key = self.stack.get_visible_child_name()
+        self.refresh_live_specials()
         if key is None or (key in self.loaded and key != "saved"):
             return
         self.loaded.add(key)
@@ -570,11 +677,17 @@ class MainWindow(Adw.ApplicationWindow):
         methods = {
             "home": (self.client.featured, self.render_home),
             "browse": (self.fetch_browse, self.render_browse),
-            "live": (self.fetch_live, self.render_live),
+            "live": (self.client.live_channels, self.render_live),
             "uhd": (self.client.uhd, self.render_uhd),
         }
         job, render = methods[key]
-        body = self.bodies[key]
+        body = (
+            self.featured_body
+            if key == "home"
+            else self.live_channels_body
+            if key == "live"
+            else self.bodies[key]
+        )
 
         def start(*_args):
             loading(body)
@@ -582,36 +695,34 @@ class MainWindow(Adw.ApplicationWindow):
 
         def failed(message):
             clear(body)
-            if key == "home":
-                self.add_continue_section(body)
             notice(body, "Couldn’t Load Programmes", message, "network-error-symbolic", retry=start)
 
         start()
 
-    def add_continue_section(self, body):
-        self.continue_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        body.append(self.continue_body)
-        self.refresh_continue()
-
     def render_continue(self, body):
-        entries = self.state.continue_watching()
-        if not entries:
-            return
-        body.append(heading("Continue Watching"))
-        self.list_rows(
-            body,
-            (
-                (item.title, f"Resume at {self.player.format_time(item.position)}", item)
-                for item in entries
-            ),
-            lambda item: self.open_programme(programme_reference(item)),
-        )
+        def render(entries):
+            entries = tuple(entries)
+            if entries == self.continue_entries:
+                return
+            self.continue_entries = entries
+            clear(body)
+            body.set_visible(bool(entries))
+            if entries:
+                body.append(heading("Continue Watching"))
+                self.list_rows(
+                    body,
+                    (
+                        (item.title, f"Resume at {self.player.format_time(item.position)}", item)
+                        for item in entries
+                    ),
+                    lambda item: self.open_programme(programme_reference(item)),
+                )
+
+        self.state_job(lambda state: state.continue_watching(), render)
 
     def render_home(self, items):
-        self.featured = items
-        body = self.bodies["home"]
+        body = self.featured_body
         clear(body)
-        self.add_continue_section(body)
         if items:
             body.append(heading("Featured"))
             self.grid(body, items)
@@ -702,9 +813,24 @@ class MainWindow(Adw.ApplicationWindow):
 
     def open_collection(self, getter, item, *, paged=False):
         scroll, body = scrolled_content()
-        self.navigation.push(navigation_page(item.title, scroll))
+        page = navigation_page(item.title, scroll)
+        self.navigation.push(page)
+        request = None
+        detached = False
+
+        def removed(_navigation, popped):
+            nonlocal detached
+            if popped is page:
+                detached = True
+                if request is not None:
+                    request.cancel()
+                self.navigation.disconnect(popped_handler)
+
+        popped_handler = self.navigation.connect("popped", removed)
 
         def render(result):
+            if detached:
+                return
             clear(body)
             items, next_page = result if paged else (result, None)
             if items or next_page is not None:
@@ -714,26 +840,20 @@ class MainWindow(Adw.ApplicationWindow):
                 notice(body, "No Programmes", "Try another collection.", "view-grid-symbolic")
 
         def start(*_args):
+            nonlocal request
             loading(body)
-            self.submit(partial(getter, item.id), render, failed)
+            request = self.submit(partial(getter, item.id), render, failed)
 
         def failed(message):
+            if detached:
+                return
             clear(body)
             notice(body, "Couldn’t Load Programmes", message, "network-error-symbolic", retry=start)
 
         start()
 
-    def fetch_live(self):
-        channels = self.client.live_channels()
-        try:
-            specials = self.client.live_specials()
-        except BBCError:
-            specials = ()
-        return channels, specials
-
-    def render_live(self, result):
-        channels, specials = result
-        body = self.bodies["live"]
+    def render_live(self, channels):
+        body = self.live_channels_body
         clear(body)
         body.append(heading("Live Channels"))
         if channels:
@@ -742,11 +862,65 @@ class MainWindow(Adw.ApplicationWindow):
             )
         else:
             notice(body, "No Live Channels", "Check again later.", "video-display-symbolic")
-        if specials:
-            body.append(heading("Special Streams"))
-            self.discovery_tiles(
-                body, specials, self.play_live, lambda _item: "video-display-symbolic", live=True
+
+    def refresh_live_specials(self):
+        if self.live_specials_source:
+            GLib.source_remove(self.live_specials_source)
+            self.live_specials_source = 0
+
+        def visible():
+            return (
+                not self.closed
+                and self.stack.get_visible_child_name() == "live"
+                and self.navigation.get_visible_page() is self.root_page
             )
+
+        if not visible():
+            if self.live_specials_request is not None and self.live_specials_request.cancel():
+                self.live_specials_request = None
+            return GLib.SOURCE_REMOVE
+
+        def render(specials):
+            if specials == self.live_specials:
+                return
+            self.live_specials = specials
+            body = self.live_specials_body
+            clear(body)
+            if specials:
+                body.append(heading("Special Streams"))
+                self.discovery_tiles(
+                    body,
+                    specials,
+                    self.play_live,
+                    lambda _item: "video-display-symbolic",
+                    live=True,
+                )
+
+        def unexpired(specials):
+            now = datetime.now(UTC)
+            return tuple(item for item in specials if item.ends_at is None or item.ends_at > now)
+
+        def loaded(specials):
+            self.live_specials_request = None
+            if not visible():
+                return
+            specials = unexpired(specials)
+            render(specials)
+            now = datetime.now(UTC)
+            delays = [(item.ends_at - now).total_seconds() for item in specials if item.ends_at]
+            delay = max(1, int(min([60, *delays]) * 1000) + 1)
+            self.live_specials_source = GLib.timeout_add(delay, refresh)
+
+        def refresh():
+            self.live_specials_source = 0
+            return self.refresh_live_specials()
+
+        render(unexpired(self.live_specials))
+        if self.live_specials_request is None:
+            self.live_specials_request = self.submit(
+                self.client.live_specials, loaded, lambda _message: loaded(self.live_specials)
+            )
+        return GLib.SOURCE_REMOVE
 
     def render_uhd(self, items):
         body = self.bodies["uhd"]
@@ -762,26 +936,49 @@ class MainWindow(Adw.ApplicationWindow):
 
     def render_saved(self):
         body = self.bodies["saved"]
-        clear(body)
-        items = self.state.saved()
-        if items:
-            body.append(heading("Saved Programmes"))
-            self.grid(body, [programme_reference(item, "programme") for item in items])
-        else:
-            notice(
-                body,
-                "No Saved Programmes",
-                "Save a programme to find it here.",
-                "user-bookmarks-symbolic",
-            )
+
+        def render(items):
+            items = tuple(items)
+            if items == self.saved_entries:
+                return
+            self.saved_entries = items
+            clear(body)
+            if items:
+                body.append(heading("Saved Programmes"))
+                self.grid(body, [programme_reference(item, "programme") for item in items])
+            else:
+                notice(
+                    body,
+                    "No Saved Programmes",
+                    "Save a programme to find it here.",
+                    "user-bookmarks-symbolic",
+                )
+
+        def failed(_message):
+            if self.saved_entries is None:
+                clear(body)
+                notice(
+                    body,
+                    "Couldn’t Load Saved Programmes",
+                    "Try opening Saved again.",
+                    "dialog-error-symbolic",
+                    retry=lambda _button: self.render_saved(),
+                )
+            else:
+                self.toast("Couldn’t refresh Saved Programmes.")
+
+        self.state_job(lambda state: state.saved(), render, failed)
 
     def refresh_continue(self):
-        if self.continue_body is not None:
-            clear(self.continue_body)
-            self.render_continue(self.continue_body)
-            self.continue_body.set_visible(self.continue_body.get_first_child() is not None)
+        self.render_continue(self.continue_body)
+
+    def player_hiding(self, _page):
+        self.player.checkpoint(force=True)
+        if self.navigation.get_visible_page() is self.root_page:
+            self.refresh_continue()
 
     def navigation_changed(self, *_args):
+        self.refresh_live_specials()
         if self.navigation.get_visible_page() is self.root_page:
             self.refresh_continue()
             if self.stack.get_visible_child_name() == "saved":
@@ -861,6 +1058,17 @@ class MainWindow(Adw.ApplicationWindow):
         body = results
         generation = 0
         source = 0
+        pending = None
+
+        def cancel():
+            nonlocal generation, source, pending
+            generation += 1
+            if source:
+                GLib.source_remove(source)
+                source = 0
+            if pending is not None:
+                pending.cancel()
+                pending = None
 
         def render(query, items):
             clear(body)
@@ -875,12 +1083,9 @@ class MainWindow(Adw.ApplicationWindow):
                 )
 
         def changed(*_args):
-            nonlocal generation, source
-            generation += 1
+            nonlocal source
+            cancel()
             request = generation
-            if source:
-                GLib.source_remove(source)
-                source = 0
             clear(body)
             query = search.get_text().strip()
             if not query and catalogue is not None:
@@ -910,19 +1115,24 @@ class MainWindow(Adw.ApplicationWindow):
                     )
 
             def start():
-                nonlocal source
+                nonlocal source, pending
                 source = 0
-                if not self.closed:
+                if not self.closed and content.get_root() is not None:
                     try:
-                        parse_pid(query)
+                        pid = parse_pid(query)
                     except BBCError:
                         lookup = partial(self.client.search, query)
                     else:
 
                         def lookup():
-                            return (self.client.programme(query),)
+                            try:
+                                return (self.client.programme(query),)
+                            except BBCError as error:
+                                if not error.unavailable or query != pid:
+                                    raise
+                            return self.client.search(query)
 
-                    self.submit(lookup, success, failure)
+                    pending = self.submit(lookup, success, failure, executor=self.search_work)
                 return GLib.SOURCE_REMOVE
 
             source = GLib.timeout_add(250, start)
@@ -930,6 +1140,7 @@ class MainWindow(Adw.ApplicationWindow):
         search.connect("notify::text", changed)
         search.connect("activate", changed)
         search.connect("stop-search", lambda entry: entry.set_text(""))
+        content.connect("unrealize", lambda _content: cancel())
         changed()
         return content, search
 
@@ -937,20 +1148,27 @@ class MainWindow(Adw.ApplicationWindow):
         scroll, body = scrolled_content(max_width=880)
         page = navigation_page(item.title, scroll)
         self.navigation.push(page)
+        detached = Event()
+        episodes = []
+        request = None
 
-        def fetch():
-            details = self.client.programme(item.pid)
-            parent = details.pid if details.kind == "programme" else details.parent_pid
-            try:
-                episodes = self.client.episodes(parent) if parent else ()
-            except BBCError:
-                if details.kind == "programme":
-                    raise
-                episodes = ()
-            return details, episodes
+        def cancelled():
+            return self.closed or (
+                detached.is_set() and not (self.playback_open and self.player.episodes is episodes)
+            )
 
-        def render(result):
-            details, episodes = result
+        def removed(_navigation, popped):
+            if popped is page:
+                detached.set()
+                if request is not None and cancelled():
+                    request.cancel()
+                self.navigation.disconnect(popped_handler)
+
+        popped_handler = self.navigation.connect("popped", removed)
+
+        def render(details):
+            if detached.is_set():
+                return
             page.set_title(details.title)
             clear(body)
             artwork = self.artwork(details, width=300)
@@ -969,21 +1187,84 @@ class MainWindow(Adw.ApplicationWindow):
             )
             if summary:
                 body.append(copy(summary, style="dim-label"))
-            self.programme_actions(body, details, episodes)
+            refresh_actions = self.programme_actions(body, details, episodes)
             if details.synopsis:
                 body.append(copy(details.synopsis))
-            if episodes:
-                self.episode_list(body, details, episodes)
-            elif details.kind == "programme":
+
+            parent = details.pid if details.kind == "programme" else details.parent_pid
+            if not parent:
+                return
+            episode_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+            feedback = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            body.append(episode_body)
+            body.append(feedback)
+
+            def partial_episodes(items):
+                if not cancelled() and len(items) >= len(episodes):
+                    episodes[:] = items
+                    if not detached.is_set():
+                        refresh_actions()
+                return GLib.SOURCE_REMOVE
+
+            def show_list():
+                clear(episode_body)
+                if episodes:
+                    self.episode_list(episode_body, details, episodes)
+
+            def loaded(items):
+                if cancelled():
+                    return
+                episodes[:] = items
+                if detached.is_set():
+                    return
+                refresh_actions()
+                show_list()
+                clear(feedback)
+                if not episodes and details.kind == "programme":
+                    notice(
+                        feedback,
+                        "No Episodes Available",
+                        "Check again later.",
+                        "video-x-generic-symbolic",
+                    )
+
+            def failed(message):
+                if detached.is_set():
+                    return
+                show_list()
+                clear(feedback)
                 notice(
-                    body, "No Episodes Available", "Check again later.", "video-x-generic-symbolic"
+                    feedback,
+                    "Couldn’t Load All Episodes",
+                    message,
+                    "network-error-symbolic",
+                    retry=load,
                 )
 
+            def load(*_args):
+                nonlocal request
+                loading(feedback)
+                request = self.submit(
+                    partial(
+                        self.client.episodes,
+                        parent,
+                        on_partial=partial(GLib.idle_add, partial_episodes),
+                        cancelled=cancelled,
+                    ),
+                    loaded,
+                    failed,
+                )
+
+            load()
+
         def start(*_args):
+            nonlocal request
             loading(body)
-            self.submit(fetch, render, failed)
+            request = self.submit(partial(self.client.programme, item.pid), render, failed)
 
         def failed(message):
+            if detached.is_set():
+                return
             clear(body)
             body.append(heading(item.title, "title-1"))
             self.programme_actions(body, item, ())
@@ -995,33 +1276,65 @@ class MainWindow(Adw.ApplicationWindow):
         group = Adw.WrapBox(child_spacing=8, line_spacing=8)
         box.append(group)
         saved_id = item.parent_pid or item.pid
-        saved = {entry.pid for entry in self.state.saved()}
-        save = Gtk.ToggleButton(icon_name="user-bookmarks-symbolic", active=saved_id in saved)
+        save = Gtk.ToggleButton(icon_name="user-bookmarks-symbolic", sensitive=False)
         save.add_css_class("detail-action")
+        saved = False
+        saving = False
 
         def update_label():
             label = "Remove from Saved" if save.get_active() else "Save Programme"
             save.set_tooltip_text(label)
             save.update_property([Gtk.AccessibleProperty.LABEL], [label])
 
-        def toggle(*_args):
-            if save.get_active():
-                self.state.save_programme(saved_id, item.title, item.image_url or None)
-                self.toast("Programme saved")
-            else:
-                self.state.remove_programme(saved_id)
-                self.toast("Programme removed from Saved")
+        def set_saved(active):
+            nonlocal saved
+            saved = active
+            save.handler_block(handler)
+            save.set_active(active)
+            save.handler_unblock(handler)
             update_label()
+            save.set_sensitive(True)
+
+        def toggle(*_args):
+            nonlocal saving
+            active = save.get_active()
+            set_saved(saved)
+            save.set_sensitive(False)
+            saving = True
+
+            def done(_value):
+                nonlocal saving
+                saving = False
+                set_saved(active)
+                self.toast("Programme saved" if active else "Programme removed from Saved")
+
+            def failed(_message):
+                nonlocal saving
+                saving = False
+                set_saved(saved)
+                self.toast("Couldn’t save programme." if active else "Couldn’t remove programme.")
+
+            def job(state):
+                if active:
+                    state.save_programme(saved_id, item.title, item.image_url or None)
+                else:
+                    state.remove_programme(saved_id)
+
+            self.state_job(job, done, failed)
+
+        def refresh_saved(*_args):
+            if not saving:
+                save.set_sensitive(False)
+                self.state_job(lambda state: state.is_saved(saved_id), set_saved)
 
         update_label()
-        save.connect("toggled", toggle)
-        playable = {
-            episode.pid: episode
-            for episode in ((item,) if item.kind == "episode" else episodes)
-            if episode.versions
-        }
-        if playable:
-            target = next(iter(playable.values()))
+        handler = save.connect("toggled", toggle)
+        group.connect("map", refresh_saved)
+        if group.get_mapped():
+            refresh_saved()
+        if item.kind == "programme" or item.versions:
+            target = item
+            progress_generation = 0
             episode_label = copy("", style="dim-label")
             if item.kind == "programme":
                 box.insert_child_after(episode_label, group.get_prev_sibling())
@@ -1040,29 +1353,51 @@ class MainWindow(Adw.ApplicationWindow):
             restart.add_css_class("detail-action")
 
             def refresh_progress():
-                nonlocal target
-                if self.closed:
+                nonlocal target, progress_generation
+                progress_generation += 1
+                generation = progress_generation
+                playable = {
+                    episode.pid: episode
+                    for episode in ((item,) if item.kind == "episode" else episodes)
+                    if episode.versions
+                }
+                play.set_visible(bool(playable))
+                episode_label.set_visible(bool(playable))
+                if not playable:
+                    restart.set_visible(False)
                     return GLib.SOURCE_REMOVE
+                target = playable.get(target.pid) or next(iter(playable.values()))
+
+                def show_progress(progress):
+                    nonlocal target
+                    if generation != progress_generation:
+                        return
+                    if item.kind == "programme":
+                        target = (
+                            playable[progress.pid] if progress else next(iter(playable.values()))
+                        )
+                        episode_label.set_label(target.subtitle or target.title)
+                    label = "Resume" if progress else "Play"
+                    play_content.set_label(label)
+                    play.update_property([Gtk.AccessibleProperty.LABEL], [label])
+                    restart.set_visible(progress is not None)
+
                 if item.kind == "programme":
-                    progress = next(
-                        (
-                            entry
-                            for entry in self.state.continue_watching()
-                            if entry.pid in playable
-                        ),
-                        None,
-                    )
-                    target = playable[progress.pid] if progress else next(iter(playable.values()))
                     episode_label.set_label(target.subtitle or target.title)
-                else:
-                    progress = self.state.progress(item.pid)
-                label = "Resume" if progress else "Play"
-                play_content.set_label(label)
-                play.update_property([Gtk.AccessibleProperty.LABEL], [label])
-                restart.set_visible(progress is not None)
+
+                def read(state):
+                    if item.kind == "programme":
+                        return next(
+                            (entry for entry in state.continue_watching() if entry.pid in playable),
+                            None,
+                        )
+                    return state.progress(item.pid)
+
+                self.state_job(read, show_progress)
                 return GLib.SOURCE_REMOVE
 
-            refresh_progress()
+            play_content.set_label("Play")
+            restart.set_visible(False)
             # The returning page can map before the player's hiding signal saves progress.
             group.connect("map", lambda _group: GLib.idle_add(refresh_progress))
             group.append(play)
@@ -1070,6 +1405,10 @@ class MainWindow(Adw.ApplicationWindow):
             if item.kind == "episode":
                 self.version_options(group, item, episodes)
         group.append(save)
+        if item.kind == "programme" or item.versions:
+            refresh_progress()
+            return refresh_progress
+        return lambda: None
 
     def version_options(self, group, episode, episodes):
         alternatives = []
@@ -1239,8 +1578,8 @@ class MainWindow(Adw.ApplicationWindow):
                 else "Couldn’t clear the TV Licence confirmation."
             )
 
-        self.submit(
-            partial(self.state.set_tv_licence_confirmed, confirmed),
+        self.state_job(
+            lambda state: state.set_tv_licence_confirmed(confirmed),
             lambda _result: self.licence_loaded(confirmed),
             failed,
         )
@@ -1249,14 +1588,28 @@ class MainWindow(Adw.ApplicationWindow):
         def play():
             if not restart and self.player.item and self.player.item.pid == item.pid:
                 self.player.checkpoint(force=True)
-            progress = self.state.progress(item.pid) if not restart else None
-            self.resolve_playback(
-                item.title if not item.subtitle else f"{item.title} · {item.subtitle}",
-                partial(self.client.resolve, item.pid, version_pid=version_pid),
-                item=item,
-                start=progress.position if progress else 0.0,
-                episodes=episodes,
-            )
+            self.play_generation += 1
+            generation = self.play_generation
+
+            def resolved(progress):
+                if generation == self.play_generation:
+                    self.resolve_playback(
+                        item.title if not item.subtitle else f"{item.title} · {item.subtitle}",
+                        partial(self.client.resolve, item.pid, version_pid=version_pid),
+                        item=item,
+                        start=progress.position if progress else 0.0,
+                        episodes=episodes,
+                    )
+
+            def failed(_message):
+                if generation == self.play_generation:
+                    self.toast("Couldn’t read viewing progress. Starting from the beginning.")
+                    resolved(None)
+
+            if restart:
+                resolved(None)
+            else:
+                self.state_job(lambda state: state.progress(item.pid), resolved, failed)
 
         self.confirm_playback(play, programme=item.pid)
 
@@ -1484,10 +1837,11 @@ class MainWindow(Adw.ApplicationWindow):
         preferences = Adw.PreferencesGroup(title="Playback")
         autoplay = Adw.SwitchRow(
             title="Play Next Episode Automatically",
-            active=self.state.autoplay_next(),
         )
-        autoplay.connect(
-            "notify::active", lambda row, _value: self.state.set_autoplay_next(row.get_active())
+        self.bind_preference(
+            autoplay,
+            lambda state: state.autoplay_next(),
+            lambda state, value: state.set_autoplay_next(value),
         )
         preferences.add(autoplay)
         vulkan_override = vulkan_sdr_requested()
@@ -1498,12 +1852,16 @@ class MainWindow(Adw.ApplicationWindow):
                 if vulkan_override
                 else "Converts HLG for SDR on compatible Intel graphics. Applies at playback start."
             ),
-            active=vulkan_override or self.state.vulkan_sdr(),
+            active=vulkan_override or self.vulkan_sdr,
             sensitive=not vulkan_override,
         )
-        tone_map.connect(
-            "notify::active", lambda row, _value: self.state.set_vulkan_sdr(row.get_active())
-        )
+        if not vulkan_override:
+            self.bind_preference(
+                tone_map,
+                lambda state: state.vulkan_sdr(),
+                lambda state, value: state.set_vulkan_sdr(value),
+                applied=lambda value: setattr(self, "vulkan_sdr", value),
+            )
         preferences.add(tone_map)
         licence = Adw.ActionRow(title="TV Licence Confirmation")
         clear_confirmation = button("Clear", lambda _button: self.store_licence_confirmation(False))
@@ -1576,6 +1934,40 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.add(page)
         dialog.present(self)
 
+    def bind_preference(self, row, read, write, *, applied=None):
+        row.set_sensitive(False)
+
+        def loaded(value):
+            row.set_active(value)
+            row.set_sensitive(True)
+            if applied:
+                applied(value)
+
+            def changed(*_args):
+                nonlocal value
+                selected = row.get_active()
+                row.set_sensitive(False)
+
+                def saved(_result):
+                    nonlocal value
+                    value = selected
+                    if applied:
+                        applied(value)
+                    row.set_sensitive(True)
+
+                def failed(_message):
+                    row.handler_block(handler)
+                    row.set_active(value)
+                    row.handler_unblock(handler)
+                    row.set_sensitive(True)
+                    self.toast("Couldn’t save playback preference.")
+
+                self.state_job(lambda state: write(state, selected), saved, failed)
+
+            handler = row.connect("notify::active", changed)
+
+        self.state_job(read, loaded)
+
     def shortcuts(self):
         dialog = Adw.ShortcutsDialog(title="Keyboard Shortcuts")
         navigation = Adw.ShortcutsSection.new("Navigation")
@@ -1604,13 +1996,20 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.present(self)
 
     def on_close(self, *_args):
+        if self.closed:
+            return False
+        # Queue the final checkpoint before letting storage drain.
+        self.player.close()
         self.closed = True
+        self.refresh_live_specials()
         self.identity_cancellable.cancel()
         if self.identity_picker is not None:
             self.identity_picker.cancel()
-        self.player.close()
         self.work.shutdown(wait=False, cancel_futures=True)
+        self.search_work.shutdown(wait=False, cancel_futures=True)
         self.images.shutdown(wait=False, cancel_futures=True)
+        self.artwork_requests.clear()
+        self.storage.shutdown(wait=False)
         return False
 
 
@@ -1639,7 +2038,7 @@ class Limegrove(Adw.Application):
         window = self.get_active_window()
         if window is None:
             window = MainWindow(
-                self, self.client_factory(), self.state_factory(), self.identity_store_factory()
+                self, self.client_factory(), self.state_factory, self.identity_store_factory()
             )
         window.present()
 

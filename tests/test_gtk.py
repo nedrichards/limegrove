@@ -1,6 +1,7 @@
 """Exercise GTK navigation and accessible controls with a local catalogue fixture."""
 
 import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -78,7 +79,7 @@ class FixtureBBC:
     def programme(self, reference):
         return self.episode
 
-    def episodes(self, _pid):
+    def episodes(self, _pid, **_options):
         return (self.episode,)
 
     def resolve(self, _pid, *, version_pid=None):
@@ -128,12 +129,14 @@ class GTKTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        state = State(Path(directory.name) / "state.sqlite3")
+        self.state = State(Path(directory.name) / "state.sqlite3")
         self.client = FixtureBBC()
         self.identity_store = Mock(spec=UHDIdentityStore)
         self.identity_store.load.return_value = None
         self.identity_store.clear.return_value = None
-        self.app = self.app_type(lambda: self.client, lambda: state, lambda: self.identity_store)
+        self.app = self.app_type(
+            lambda: self.client, lambda: self.state, lambda: self.identity_store
+        )
         self.app.set_application_id(f"com.nedrichards.Limegrove.{self._testMethodName}")
         self.app.set_flags(self.Gio.ApplicationFlags.NON_UNIQUE)
         self.assertTrue(self.app.register(None))
@@ -145,6 +148,7 @@ class GTKTest(unittest.TestCase):
             self.window.destroy()
 
         self.addCleanup(close_window)
+        self.wait_for(lambda: self.window.licence_saved is not None)
 
     def wait_for(self, condition):
         context = self.GLib.MainContext.default()
@@ -299,6 +303,27 @@ class GTKTest(unittest.TestCase):
         self.assertIsNone(grid.get_child_at_index(25))
         self.assertIs(self.window.navigation.get_visible_page(), page)
 
+    def test_category_advances_past_empty_and_duplicate_pages(self):
+        episode = self.client.episode
+        final = replace(episode, pid="m0000002", title="Later Programme")
+        pages = {1: ((), 2), 2: ((episode,), 3), 3: ((episode,), 4), 4: ((final,), None)}
+
+        def page(_category, number=1):
+            return pages[number]
+
+        getter = Mock(side_effect=page)
+        self.window.open_collection(getter, Category("drama", "Drama"), paged=True)
+        self.wait_for(lambda: self.has_label(final.title))
+        self.assertEqual(
+            [entry.args for entry in getter.call_args_list],
+            [
+                ("drama",),
+                ("drama", 2),
+                ("drama", 3),
+                ("drama", 4),
+            ],
+        )
+
     def test_uhd_cards_fetch_artwork_for_listings_without_an_image_url(self):
         programme = Programme("m0444444", "UHD Fixture", kind="programme", uhd=True)
         from gi.repository import GdkPixbuf
@@ -310,7 +335,9 @@ class GTKTest(unittest.TestCase):
         with (
             patch.object(self.client, "uhd", return_value=(programme,)),
             patch.object(self.client, "fetch_artwork", return_value=image) as fetch,
-            patch.object(GdkPixbuf.Pixbuf, "new_from_stream", return_value=pixbuf) as decode,
+            patch.object(
+                GdkPixbuf.Pixbuf, "new_from_stream_at_scale", return_value=pixbuf
+            ) as decode,
         ):
             self.window.stack.set_visible_child_name("uhd")
             self.wait_for(lambda: self.has_label("UHD Fixture"))
@@ -323,6 +350,55 @@ class GTKTest(unittest.TestCase):
             )
             fetch.assert_any_call(programme)
             decode.assert_called()
+
+    def test_artwork_cancels_unmapped_cards_and_reuses_scaled_decode(self):
+        from gi.repository import GdkPixbuf
+
+        self.wait_for(lambda: self.has_label("Featured"))
+        hold = threading.Event()
+        old = tuple(
+            replace(self.client.episode, pid=f"m{i:07d}", title=f"Old {i}") for i in range(24)
+        )
+        new = replace(self.client.episode, image_url="https://example.invalid/art.jpg", title="New")
+        same_art = replace(new, pid="m9999999", title="Also New")
+        started = []
+        decode_calls = []
+        pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 156, 88)
+
+        def fetch(item):
+            started.append(item)
+            if item in old:
+                hold.wait(3)
+                return None
+            return b"artwork"
+
+        def decode(_stream, width, _height, _aspect, _cancellable):
+            decode_calls.append((threading.current_thread(), width))
+            return pixbuf
+
+        def ready():
+            pictures = [widget for widget in self.widgets() if isinstance(widget, self.Gtk.Picture)]
+            return len(pictures) == 2 and all(picture.get_paintable() for picture in pictures)
+
+        with (
+            patch.object(self.client, "fetch_artwork", fetch),
+            patch.object(GdkPixbuf.Pixbuf, "new_from_stream_at_scale", decode),
+        ):
+            try:
+                self.window.render_home(old)
+                self.wait_for(lambda: len(started) == 4)
+                self.window.render_home((new, same_art))
+            finally:
+                hold.set()
+            self.wait_for(ready)
+            self.assertEqual(started[4:], [new])
+            self.assertEqual(len(decode_calls), 1)
+            thread, width = decode_calls[0]
+            self.assertIsNot(thread, threading.main_thread())
+            self.assertEqual(width, 156 * self.window.get_scale_factor())
+            self.window.render_home((same_art, new))
+            self.wait_for(ready)
+            self.assertEqual(started[4:], [new])
 
     def test_search_direct_link_empty_and_error(self):
         self.window.open_search()
@@ -394,12 +470,195 @@ class GTKTest(unittest.TestCase):
         category.emit("clicked")
         self.wait_for(lambda: self.has_label(self.client.episode.title))
 
+    def test_ambiguous_title_falls_back_to_search_but_explicit_link_does_not(self):
+        self.window.stack.set_visible_child_name("browse")
+        search = self.window.browse_search
+        result = replace(self.client.episode, title="Sherlock Fixture")
+        with (
+            patch.object(
+                self.client, "programme", side_effect=BBCError("Missing", status=404)
+            ) as detail,
+            patch.object(self.client, "search", return_value=(result,)) as lookup,
+        ):
+            search.set_text("sherlock")
+            self.wait_for(lambda: self.has_label(result.title))
+            detail.assert_called_once_with("sherlock")
+            lookup.assert_called_once_with("sherlock")
+            search.set_text("https://www.bbc.co.uk/iplayer/episode/m0123456")
+            self.wait_for(lambda: self.has_label("Search Unavailable"))
+            self.assertEqual(detail.call_count, 2)
+            lookup.assert_called_once()
+
+    def test_search_supersedes_queued_work_without_starving_detail_requests(self):
+        self.window.stack.set_visible_child_name("browse")
+        self.wait_for(lambda: self.has_label("Categories"))
+        hold = threading.Event()
+        started = []
+
+        def lookup(query):
+            started.append(query)
+            if query.startswith("running"):
+                hold.wait(5)
+            return (replace(self.client.episode, title=query),)
+
+        search = self.window.browse_search
+        with (
+            patch.object(self.client, "search", lookup),
+            patch.object(
+                self.window.search_work, "submit", wraps=self.window.search_work.submit
+            ) as submit,
+        ):
+            try:
+                search.set_text("running one")
+                self.wait_for(lambda: len(started) == 1)
+                search.set_text("running two")
+                self.wait_for(lambda: len(started) == 2)
+                search.set_text("obsolete queued search")
+                self.wait_for(lambda: submit.call_count == 3)
+                search.set_text("latest search")
+                self.wait_for(lambda: submit.call_count == 4)
+                self.window.open_programme(self.client.episode)
+                self.wait_for(lambda: self.has_label(self.client.episode.synopsis))
+                self.window.navigation.pop()
+            finally:
+                hold.set()
+            self.wait_for(lambda: self.has_label("latest search"))
+            self.assertEqual(started, ["running one", "running two", "latest search"])
+
+    def test_continue_watching_loads_while_featured_is_pending(self):
+        self.wait_for(lambda: self.has_label("Featured"))
+        episode = self.client.episode
+        self.state.record_progress(episode.pid, episode.title, 30, 120)
+        release = threading.Event()
+
+        def featured():
+            release.wait(3)
+            return ()
+
+        with patch.object(self.client, "featured", featured):
+            try:
+                self.window.loaded.discard("home")
+                self.window.section_changed()
+                self.window.refresh_continue()
+                self.wait_for(lambda: self.has_label("Resume at 0:30", self.window.continue_body))
+                self.assertFalse(self.has_label("Featured"))
+            finally:
+                release.set()
+
+    def test_live_specials_refresh_on_reentry_and_at_the_event_end(self):
+        now = datetime.now(UTC)
+        first = LiveChannel(
+            "red_button_one", "Red Button One", "First Event", now + timedelta(seconds=1)
+        )
+        second = replace(first, event="Second Event", ends_at=now + timedelta(minutes=2))
+        third = replace(second, event="Third Event")
+        with (
+            patch.object(self.client, "live_specials", side_effect=[(first,), (second,), (third,)]),
+            patch.object(self.client, "live_channels", wraps=self.client.live_channels) as channels,
+        ):
+            self.window.stack.set_visible_child_name("live")
+            self.wait_for(lambda: self.has_label(first.event))
+            self.wait_for(lambda: self.has_label(second.event))
+            self.assertFalse(self.has_label(first.event))
+            self.window.stack.set_visible_child_name("home")
+            self.window.stack.set_visible_child_name("live")
+            self.wait_for(lambda: self.has_label(third.event))
+            self.assertFalse(self.has_label(second.event))
+            channels.assert_called_once()
+
+    def test_detail_actions_and_partial_episodes_survive_a_later_page_failure(self):
+        episode = self.client.episode
+        programme = Programme(
+            episode.parent_pid, episode.title, synopsis="Series synopsis", kind="programme"
+        )
+        release = threading.Event()
+
+        def episodes(_pid, *, on_partial, cancelled):
+            self.assertFalse(cancelled())
+            on_partial((episode,))
+            release.wait(3)
+            raise BBCError("A later page is unavailable.")
+
+        with (
+            patch.object(self.client, "programme", return_value=programme),
+            patch.object(self.client, "episodes", episodes),
+        ):
+            try:
+                self.window.open_programme(programme)
+                self.wait_for(lambda: self.has_label(programme.synopsis) and self.has_label("Play"))
+                self.assertFalse(self.has_label("Couldn’t Load All Episodes"))
+            finally:
+                release.set()
+            self.wait_for(lambda: self.has_label("Couldn’t Load All Episodes"))
+            self.assertTrue(self.has_label("Play"))
+            self.assertTrue(self.has_label("Episodes"))
+
+    def test_save_stays_responsive_under_lock_and_updates_the_previous_page(self):
+        episode = self.client.episode
+        programme = Programme(
+            episode.parent_pid, episode.title, synopsis="Series synopsis", kind="programme"
+        )
+
+        def bookmark(page):
+            return next(
+                (
+                    widget
+                    for widget in self.widgets(page)
+                    if isinstance(widget, self.Gtk.ToggleButton)
+                    and widget.has_css_class("detail-action")
+                ),
+                None,
+            )
+
+        with patch.object(self.client, "programme", side_effect=[programme, episode]):
+            self.window.open_programme(programme)
+            series_page = self.window.navigation.get_visible_page()
+            self.wait_for(
+                lambda: (save := bookmark(series_page)) is not None and save.get_sensitive()
+            )
+            self.window.open_programme(episode)
+            episode_page = self.window.navigation.get_visible_page()
+            self.wait_for(
+                lambda: (save := bookmark(episode_page)) is not None and save.get_sensitive()
+            )
+            save = bookmark(episode_page)
+
+            conn = sqlite3.connect(self.state.path)
+            write_started = threading.Event()
+            heartbeat = []
+            real_save = self.state.save_programme
+
+            def write(*args):
+                write_started.set()
+                real_save(*args)
+
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                with patch.object(self.state, "save_programme", write):
+                    save.set_active(True)
+                    self.GLib.idle_add(lambda: heartbeat.append(True) or False)
+                    self.wait_for(lambda: write_started.is_set() and heartbeat)
+                    self.assertFalse(save.get_active())
+                    self.assertFalse(save.get_sensitive())
+                    conn.rollback()
+                    self.wait_for(lambda: save.get_active() and save.get_sensitive())
+            finally:
+                conn.close()
+
+            with patch.object(self.state, "remove_programme", side_effect=sqlite3.OperationalError):
+                save.set_active(False)
+                self.wait_for(save.get_sensitive)
+                self.assertTrue(save.get_active())
+                self.assertTrue(self.state.is_saved(programme.pid))
+            self.window.navigation.pop()
+            self.wait_for(lambda: bookmark(series_page).get_active())
+
     def test_programme_primary_action_and_episode_quick_play(self):
         first = self.client.episode
         second = replace(first, pid="m0123457", subtitle="2. Under the Ocean")
         episodes = (first, second)
         programme = Programme(first.parent_pid, first.title, kind="programme")
-        self.window.state.record_progress(second.pid, second.title, 42, 120)
+        self.state.record_progress(second.pid, second.title, 42, 120)
         with (
             patch.object(self.client, "programme", return_value=programme),
             patch.object(self.client, "episodes", return_value=episodes),
@@ -413,14 +672,14 @@ class GTKTest(unittest.TestCase):
                 if isinstance(widget, self.Gtk.Button) and widget.has_css_class("suggested-action")
             )
             primary.emit("clicked")
-            play.assert_called_once_with(second, episodes)
+            play.assert_called_once_with(second, list(episodes))
             quick_play = next(
                 widget
                 for widget in self.widgets()
                 if widget.get_tooltip_text() == f"Play {first.subtitle}"
             )
             quick_play.emit("clicked")
-            self.assertEqual(play.call_args, call(first, episodes))
+            self.assertEqual(play.call_args, call(first, list(episodes)))
 
     def test_player_navigation_controls_and_theme(self):
         from gi.repository import Gdk
@@ -618,7 +877,7 @@ class GTKTest(unittest.TestCase):
         with patch.object(player, "inhibit"):
             player.update(selected)
             player.engine.on_caption("First line\nSecond line")
-            self.wait_for(player.captions_label.get_mapped)
+            self.wait_for(lambda: player.captions_label.get_width() >= 300)
             self.assertEqual(
                 player.captions_label.get_text().splitlines(), ["First line", "Second line"]
             )
@@ -1040,7 +1299,8 @@ class GTKTest(unittest.TestCase):
             self.assertFalse(player.active)
             self.assertIs(window.navigation.get_visible_page(), search)
             self.assertIs(window.navigation.get_previous_page(search), details)
-            self.assertEqual(window.state.progress(episode.pid).position, 12)
+            self.wait_for(lambda: self.state.progress(episode.pid) is not None)
+            self.assertEqual(self.state.progress(episode.pid).position, 12)
 
     def test_tv_licence_confirmation_remembered_and_cleared(self):
         from limegrove.ui import MainWindow
@@ -1060,15 +1320,17 @@ class GTKTest(unittest.TestCase):
         self.window.confirm_playback(played)
         respond(self.window, "Cancel")
         played.assert_not_called()
-        self.assertFalse(self.window.state.tv_licence_confirmed())
+        self.assertFalse(self.state.tv_licence_confirmed())
 
         self.window.confirm_playback(played)
         respond(self.window, "Confirm & Watch")
         played.assert_called_once_with()
         self.wait_for(lambda: self.window.licence_saved is True)
 
-        state = State(self.window.state.path)
-        reopened = MainWindow(self.app, self.client, state, self.identity_store)
+        state = State(self.state.path)
+        self.window.on_close()
+        self.window.destroy()
+        reopened = MainWindow(self.app, self.client, lambda: state, self.identity_store)
         self.addCleanup(reopened.destroy)
         self.addCleanup(reopened.on_close)
         reopened.present()
@@ -1129,7 +1391,7 @@ class GTKTest(unittest.TestCase):
         other_series = replace(current, pid="m0200001", series_id="m0100002")
         upcoming = replace(current, pid="m0200002")
         after_upcoming = replace(current, pid="m0200003")
-        self.window.state.record_progress(current.pid, current.title, 42, 120)
+        self.state.record_progress(current.pid, current.title, 42, 120)
 
         with patch.object(player.engine, "play") as play, patch.object(player, "inhibit"):
             self.window.play_episode(current, (current, other_series, upcoming, after_upcoming))
@@ -1138,11 +1400,13 @@ class GTKTest(unittest.TestCase):
             player.finished(True)
             self.wait_for(lambda: play.call_count == 2)
             self.assertEqual(player.item.pid, upcoming.pid)
-            self.assertIsNone(self.window.state.progress(current.pid))
+            self.assertIsNone(self.state.progress(current.pid))
 
-            self.window.state.set_autoplay_next(False)
+            self.state.set_autoplay_next(False)
             player.finished(True)
-            self.assertIs(self.window.navigation.get_visible_page(), self.window.root_page)
+            self.wait_for(
+                lambda: self.window.navigation.get_visible_page() is self.window.root_page
+            )
             self.assertEqual(play.call_count, 2)
 
     def test_completion_refreshes_continue_watching_when_home_is_already_visible(self):
@@ -1151,8 +1415,8 @@ class GTKTest(unittest.TestCase):
         self.wait_for(lambda: self.window.continue_body is not None)
         player = self.window.player
         episode = self.client.episode
-        self.window.state.record_progress(episode.pid, episode.title, 42, 120)
-        self.window.state.set_autoplay_next(False)
+        self.state.record_progress(episode.pid, episode.title, 42, 120)
+        self.state.set_autoplay_next(False)
         with patch.object(self.client, "featured", side_effect=BBCError("Catalogue unavailable")):
             self.window.loaded.discard("home")
             self.window.section_changed()
@@ -1166,9 +1430,9 @@ class GTKTest(unittest.TestCase):
             self.wait_for(self.window.continue_body.get_mapped)
             self.assertTrue(self.has_label(episode.title, self.window.continue_body))
             player.finished(True)
-        self.assertIsNone(self.window.state.progress(episode.pid))
+        self.wait_for(lambda: self.state.progress(episode.pid) is None)
         self.assertIs(self.window.navigation.get_visible_page(), self.window.root_page)
-        self.assertFalse(self.window.continue_body.get_visible())
+        self.wait_for(lambda: not self.window.continue_body.get_visible())
 
     def test_restart_retry_preserves_the_current_attempt_position(self):
         from limegrove.playback import PlaybackStatus
@@ -1176,7 +1440,7 @@ class GTKTest(unittest.TestCase):
         self.window.playback_confirmed = True
         player = self.window.player
         episode = self.client.episode
-        self.window.state.record_progress(episode.pid, episode.title, 42, 120)
+        self.state.record_progress(episode.pid, episode.title, 42, 120)
         stream = Stream("https://stream.example.invalid/episode", "hls")
         playback = Playback(episode.versions, (stream,))
 
@@ -1292,7 +1556,8 @@ class GTKTest(unittest.TestCase):
             self.assertTrue(play.call_args.args[0].endswith("/second"))
             self.assertEqual(play.call_args.kwargs["start"], 12)
             self.assertTrue(play.call_args.kwargs["paused"])
-            self.assertEqual(self.window.state.progress(self.client.episode.pid).position, 12)
+            self.wait_for(lambda: self.state.progress(self.client.episode.pid) is not None)
+            self.assertEqual(self.state.progress(self.client.episode.pid).position, 12)
             player.update(PlaybackStatus(error="Access denied", access_denied=True))
             player.finished(False)
             self.assertEqual(play.call_count, 2)
@@ -1511,7 +1776,7 @@ class GTKTest(unittest.TestCase):
         player = self.window.player
         button = player.skip_button
         episode = self.client.episode
-        self.window.state.record_progress(episode.pid, episode.title, 8, 120)
+        self.state.record_progress(episode.pid, episode.title, 8, 120)
         original, described = episode.versions
         streams = (
             Stream(
@@ -1597,11 +1862,11 @@ class GTKTest(unittest.TestCase):
             action("Play").emit("clicked")
             self.wait_for(lambda: play.call_count == 1 and not page.get_mapped())
             player.update(PlaybackStatus(width=1280, duration=120, position=42))
-            self.assertIsNone(self.window.state.progress(episode.pid))
+            self.assertIsNone(self.state.progress(episode.pid))
             self.assertTrue(self.window.navigation.pop())
             self.wait_for(lambda: self.has_label("Resume", page))
             self.assertTrue(action("Restart").get_visible())
-            self.assertEqual(self.window.state.progress(episode.pid).position, 42)
+            self.assertEqual(self.state.progress(episode.pid).position, 42)
 
             player.update(PlaybackStatus(width=1280, duration=120, position=43))
             action("Resume").emit("clicked")
@@ -1616,7 +1881,7 @@ class GTKTest(unittest.TestCase):
             player.finished(True)
             self.wait_for(lambda: self.has_label("Play", page))
             self.assertFalse(action("Restart").get_visible())
-            self.assertIsNone(self.window.state.progress(episode.pid))
+            self.assertIsNone(self.state.progress(episode.pid))
 
     def test_tone_mapping_preference_applies_to_next_playback(self):
         player = self.window.player
@@ -1644,11 +1909,12 @@ class GTKTest(unittest.TestCase):
                 and item.get_title() == "Tone Map HLG to SDR"
             )
             self.assertTrue(tone_map.get_active())
+            self.wait_for(tone_map.get_sensitive)
             switch = next(
                 item for item in self.widgets(tone_map) if isinstance(item, self.Gtk.Switch)
             )
             self.assertTrue(switch.activate())
-            self.wait_for(lambda: not self.window.state.vulkan_sdr())
+            self.wait_for(lambda: not self.window.vulkan_sdr)
             self.assertEqual(start.call_count, 1)
             dialog.force_close()
 

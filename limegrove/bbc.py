@@ -113,6 +113,7 @@ class LiveChannel:
     id: str
     title: str
     event: str = ""
+    ends_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -604,17 +605,35 @@ class BBCClient:
             raise BBCError("This BBC programme is unavailable.", unavailable=True)
         return programme
 
-    def episodes(self, pid: str) -> tuple[Programme, ...]:
+    def episodes(self, pid: str, *, on_partial=None, cancelled=None) -> tuple[Programme, ...]:
+        """Collect playable episodes, optionally publishing progress for a detail page."""
+        episodes = []
+        try:
+            for batch in self._episode_batches(pid, cancelled):
+                if batch and not episodes and on_partial is not None:
+                    on_partial(_ordered(list(batch)))
+                episodes.extend(batch)
+        except BBCError:
+            if episodes and on_partial is not None:
+                on_partial(_ordered(episodes))
+            raise
+        return _ordered(episodes)
+
+    def _episode_batches(self, pid: str, cancelled):
         pid = parse_pid(pid)
-        episodes: dict[str, Programme] = {}
+        playable: set[str] = set()
         seen: set[str] = set()
         for page in range(1, 201):
+            if cancelled is not None and cancelled():
+                return
             try:
                 result = self._episode_page(pid, page)
             except BBCError as error:
                 if page == 1 and error.unavailable:
                     episode = self._episode(pid)
-                    return (episode,) if episode.versions else ()
+                    if episode.versions:
+                        yield (episode,)
+                    return
                 raise
             items = _items(result.get("elements"))
             count = result.get("count")
@@ -622,13 +641,18 @@ class BBCClient:
                 raise BBCError("Unexpected BBC episode count.")
             if page == 1 and count == 0 and result.get("programme") is None:
                 episode = self._episode(pid)
-                return (episode,) if episode.versions else ()
-            entries = self._entries(items)
-            for entry in entries:
-                if entry.versions:
-                    episodes.setdefault(entry.pid, entry)
+                if episode.versions:
+                    yield (episode,)
+                return
+            batch = tuple(
+                entry
+                for entry in self._entries(items)
+                if entry.versions and entry.pid not in playable
+            )
+            playable.update(entry.pid for entry in batch)
+            yield batch
             if page * result["per_page"] >= count:
-                return _ordered(list(episodes.values()))
+                return
             new_ids = {_text(item.get("id")) for item in items} - seen - {""}
             if not new_ids:
                 raise BBCError("The BBC episode listing stopped before its final page.")
@@ -658,7 +682,7 @@ class BBCClient:
             start, end = (_text(schedule_time.get(key)) for key in ("start", "end"))
             if start and end and _current(start, end, now):
                 event = _text(_dictionary(item.get("episode")).get("title"))
-                return (LiveChannel(RED_BUTTON, title, event),)
+                return (LiveChannel(RED_BUTTON, title, event, _instant(end)),)
         return ()
 
     def resolve(self, pid: str, *, version_pid: str | None = None) -> Playback:
