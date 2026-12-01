@@ -67,7 +67,7 @@ STYLES = """
 .catalogue-card .programme-art { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .programme-copy { padding: 8px 12px 12px; }
 .discovery-tile { padding: 12px; border-radius: 12px; }
-.live-tile { min-height: 72px; }
+.live-tile { min-height: 80px; }
 .channel-badge {
   background: alpha(currentColor, 0.10);
   border-radius: 8px;
@@ -264,7 +264,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.add_breakpoint(compact)
 
         for key, label, icon in SECTIONS:
-            scroll, body = scrolled_content()
+            scroll, body = scrolled_content(max_width=1000) if key == "live" else scrolled_content()
             if key == "browse":
                 catalogue = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
                 scroll, self.browse_search = self.search_content(scroll, body, catalogue=catalogue)
@@ -736,13 +736,15 @@ class MainWindow(Adw.ApplicationWindow):
             homogeneous=True,
             selection_mode=Gtk.SelectionMode.NONE,
             min_children_per_line=1,
-            max_children_per_line=4,
-            row_spacing=8,
-            column_spacing=8,
+            max_children_per_line=6 if live else 4,
+            row_spacing=12 if live else 8,
+            column_spacing=12 if live else 8,
         )
         for item in items:
             panel = Gtk.Box(
-                orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=11 if live else 6,
+                valign=Gtk.Align.CENTER,
             )
             badge = None
             if live:

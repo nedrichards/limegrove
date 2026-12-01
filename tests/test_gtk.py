@@ -219,6 +219,43 @@ class GTKTest(unittest.TestCase):
         )
         self.assertTrue(self.has_label("Red", tiles[3]))
 
+    def test_live_badge_spacing_and_two_columns_at_minimum_width(self):
+        self.window.set_default_size(360, 600)
+        with patch.object(
+            self.client,
+            "live_channels",
+            return_value=(LiveChannel("bbc_one", "BBC One"), LiveChannel("bbc_two", "BBC Two")),
+        ):
+            self.window.stack.set_visible_child_name("live")
+            body = self.window.live_channels_body
+            self.wait_for(lambda: self.has_label("BBC Two", body))
+
+        one, two = (
+            widget
+            for widget in self.widgets(body)
+            if isinstance(widget, self.Gtk.Button) and widget.has_css_class("live-tile")
+        )
+        self.wait_for(
+            lambda: (
+                self.window.compact_layout
+                and self.window.get_width() == 360
+                and two.get_width() > 0
+            )
+        )
+        valid, one_bounds = one.compute_bounds(self.window)
+        self.assertTrue(valid)
+        valid, two_bounds = two.compute_bounds(self.window)
+        self.assertTrue(valid)
+        self.assertEqual(one_bounds.get_y(), two_bounds.get_y())
+        self.assertLessEqual(two_bounds.get_x() + two_bounds.get_width(), 360)
+        badge = two.get_child().get_first_child()
+        title = badge.get_next_sibling()
+        _, badge_bounds = badge.compute_bounds(two)
+        _, title_bounds = title.compute_bounds(two)
+        self.assertGreaterEqual(
+            title_bounds.get_y() - badge_bounds.get_y() - badge_bounds.get_height(), 10
+        )
+
     def test_compact_home_appends_catalogue_cards_on_scroll(self):
         self.wait_for(lambda: self.has_label(self.client.episode.title))
         self.window.set_default_size(480, 600)
