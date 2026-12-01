@@ -26,6 +26,7 @@ _UHD_FALLBACK_REASONS = {
     UHDFallback.PLAYBACK_FAILED: "The verified UHD streams could not play",
 }
 _PLAYER_IDLE_MS = 1000
+_FULLSCREEN_KEYBOARD_IDLE_MS = 3000
 _FULLSCREEN_CONTROLS_FADE_MS = 180
 _CAPTION_MAX_LINES = 4
 
@@ -116,6 +117,7 @@ class PlayerView:
         self.window_presentation = WindowPresentation()
         self._controls_hide_source = 0
         self._controls_finish_source = 0
+        self._last_control_focus = None
         self._pointer_position = None
         self._windowed_cursor_hide_source = 0
 
@@ -252,6 +254,9 @@ class PlayerView:
         fullscreen_keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.BUBBLE)
         fullscreen_keys.connect("key-pressed", self.leave_fullscreen_key)
         self.page.add_controller(fullscreen_keys)
+        keyboard_activity = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keyboard_activity.connect("key-pressed", self.on_fullscreen_key)
+        self.page.add_controller(keyboard_activity)
         pointer = Gtk.EventControllerMotion(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         pointer.connect("motion", self.on_pointer_motion)
         self.page.add_controller(pointer)
@@ -843,6 +848,7 @@ class PlayerView:
             )
 
     def on_video_clicked(self, _gesture, count, _x, _y):
+        self._last_control_focus = None
         if self.window.is_fullscreen():
             self.reveal_fullscreen_controls()
         else:
@@ -889,7 +895,7 @@ class PlayerView:
         self.picture.set_cursor_from_name("none")
         return GLib.SOURCE_REMOVE
 
-    def reveal_fullscreen_controls(self):
+    def reveal_fullscreen_controls(self, *, keyboard=False):
         if not self.window.is_fullscreen():
             return
         if self._controls_finish_source:
@@ -899,7 +905,7 @@ class PlayerView:
         self.controls.set_visible(True)
         self.controls.remove_css_class("controls-hidden")
         self.toolbar.set_reveal_bottom_bars(True)
-        self.schedule_controls_hide()
+        self.schedule_controls_hide(keyboard=keyboard)
 
     def controls_in_use(self):
         return (
@@ -922,7 +928,7 @@ class PlayerView:
             else:
                 self.schedule_controls_hide()
 
-    def schedule_controls_hide(self):
+    def schedule_controls_hide(self, *, keyboard=False):
         if self._controls_hide_source:
             GLib.source_remove(self._controls_hide_source)
             self._controls_hide_source = 0
@@ -932,9 +938,8 @@ class PlayerView:
             and not self.controls.has_css_class("controls-hidden")
             and not self.controls_in_use()
         ):
-            self._controls_hide_source = GLib.timeout_add(
-                _PLAYER_IDLE_MS, self.hide_controls_if_idle
-            )
+            idle_ms = _FULLSCREEN_KEYBOARD_IDLE_MS if keyboard else _PLAYER_IDLE_MS
+            self._controls_hide_source = GLib.timeout_add(idle_ms, self.hide_controls_if_idle)
 
     def hide_controls_if_idle(self):
         self._controls_hide_source = 0
@@ -956,6 +961,7 @@ class PlayerView:
             return GLib.SOURCE_REMOVE
         focus = self.window.get_focus()
         if focus is not None and focus.is_ancestor(self.controls):
+            self._last_control_focus = focus.weak_ref()
             self.video.grab_focus()
         self.toolbar.set_reveal_bottom_bars(False)
         self.controls.set_visible(False)
@@ -983,6 +989,7 @@ class PlayerView:
 
     def fullscreen_changed(self, *_args):
         fullscreen = self.window.is_fullscreen()
+        self._last_control_focus = None
         self._pointer_position = None
         self.reset_windowed_cursor()
         if self._controls_hide_source:
@@ -1015,8 +1022,29 @@ class PlayerView:
             if self.windowed_pointer.contains_pointer():
                 self.schedule_windowed_cursor_hide()
 
+    def on_fullscreen_key(self, _controller, keyval, _keycode, state):
+        if not self.window.is_fullscreen():
+            return False
+        modifiers = state & Gtk.accelerator_get_default_mod_mask() & ~Gdk.ModifierType.SHIFT_MASK
+        tab = keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab) and not modifiers
+        focus = self.window.get_focus()
+        self.reveal_fullscreen_controls(
+            keyboard=tab or (focus is not None and focus.is_ancestor(self.controls))
+        )
+        if tab and focus is self.video and self._last_control_focus is not None:
+            control = self._last_control_focus()
+            self._last_control_focus = None
+            if (
+                control is not None
+                and control.is_ancestor(self.controls)
+                and control.get_mapped()
+                and control.grab_focus()
+            ):
+                self.window.set_focus_visible(True)
+                return True
+        return False
+
     def leave_fullscreen_key(self, _controller, keyval, _keycode, state):
-        self.reveal_fullscreen_controls()
         if (
             keyval == Gdk.KEY_Escape
             and not state & Gtk.accelerator_get_default_mod_mask()

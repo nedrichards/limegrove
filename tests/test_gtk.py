@@ -170,12 +170,14 @@ class GTKTest(unittest.TestCase):
             for widget in self.widgets(node)
         )
 
-    def key_controller(self, widget):
+    def key_controller(self, widget, phase=None):
+        phase = phase or self.Gtk.PropagationPhase.BUBBLE
         controllers = widget.observe_controllers()
         return next(
             item
             for i in range(controllers.get_n_items())
             if isinstance(item := controllers.get_item(i), self.Gtk.EventControllerKey)
+            and item.get_propagation_phase() == phase
         )
 
     def test_discovery_detail_artwork_layout_and_special_stream(self):
@@ -861,6 +863,51 @@ class GTKTest(unittest.TestCase):
             select.assert_called_once_with(1)
             self.wait_for(lambda: not player.controls.get_visible())
             self.assertEqual(self.window.get_cursor().get_name(), "none")
+
+    def test_fullscreen_keyboard_activity_delays_hide_and_tab_restores_focus(self):
+        from gi.repository import Gdk, Gtk
+
+        player = self.window.player
+        self.window.show_player()
+        self.wait_for(player.pause_button.get_mapped)
+        keys = self.key_controller(player.page, Gtk.PropagationPhase.CAPTURE)
+        no_modifiers = Gdk.ModifierType(0)
+        with (
+            patch.object(self.window, "is_fullscreen", return_value=True),
+            patch("limegrove.player_view._PLAYER_IDLE_MS", 50),
+            patch("limegrove.player_view._FULLSCREEN_KEYBOARD_IDLE_MS", 250),
+            patch("limegrove.player_view._FULLSCREEN_CONTROLS_FADE_MS", 10),
+        ):
+            player.fullscreen_changed()
+            self.assertTrue(player.pause_button.grab_focus())
+            pointer_timer = player._controls_hide_source
+            # Let the focused button handle Space after observing the activity.
+            self.assertFalse(keys.emit("key-pressed", Gdk.KEY_space, 0, no_modifiers))
+            keyboard_timer = player._controls_hide_source
+            self.assertNotEqual(keyboard_timer, pointer_timer)
+            elapsed = []
+            self.GLib.timeout_add(100, lambda: elapsed.append(True) or self.GLib.SOURCE_REMOVE)
+            self.wait_for(lambda: elapsed)
+            self.assertTrue(player.controls.get_visible())
+            self.assertIs(self.window.get_focus(), player.pause_button)
+
+            self.wait_for(lambda: not player.controls.get_visible())
+            self.assertIs(self.window.get_focus(), player.video)
+            self.assertTrue(keys.emit("key-pressed", Gdk.KEY_Tab, 0, no_modifiers))
+            self.assertTrue(player.controls.get_visible())
+            self.assertIs(self.window.get_focus(), player.pause_button)
+            self.assertTrue(self.window.get_focus_visible())
+
+            self.wait_for(lambda: not player.controls.get_visible())
+            self.assertTrue(
+                keys.emit("key-pressed", Gdk.KEY_ISO_Left_Tab, 0, Gdk.ModifierType.SHIFT_MASK)
+            )
+            self.assertIs(self.window.get_focus(), player.pause_button)
+
+            self.wait_for(lambda: not player.controls.get_visible())
+            player.pause_button.set_sensitive(False)
+            self.assertFalse(keys.emit("key-pressed", Gdk.KEY_Tab, 0, no_modifiers))
+            self.assertIs(self.window.get_focus(), player.video)
 
     def test_programme_captions_have_a_separate_text_strip(self):
         from limegrove.playback import PROGRAMME_CAPTIONS, PlaybackStatus
