@@ -49,7 +49,7 @@ class FixtureTransport:
         self.replies = replies
         self.requests = []
 
-    def get(self, url, *, limit=None):
+    def get(self, url, *, limit=None, same_origin=False):
         self.requests.append(url)
         result = self.replies.get(urlsplit(url).path)
         if result is None:
@@ -60,8 +60,8 @@ class FixtureTransport:
             return json.dumps(result).encode()
         return result
 
-    def get_with_url(self, url, *, limit=None):
-        return self.get(url, limit=limit), url
+    def get_with_url(self, url, *, limit=None, follow_redirects=True, same_origin=False):
+        return self.get(url, limit=limit, same_origin=same_origin), url
 
 
 def replies():

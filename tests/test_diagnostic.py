@@ -173,14 +173,14 @@ class DiagnosticTests(unittest.TestCase):
             def resolve_live(self, _channel):
                 return Playback((), (Stream(address, "hls", height=720),))
 
-            def fetch_manifest_with_url(self, source):
+            def fetch_manifest_with_url(self, source, *, same_origin=False):
                 if isinstance(source, Stream):
                     return (
                         b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720\n"
                         b"high.m3u8?signature=media-token\n",
                         address,
                     )
-                if source == selected:
+                if source == selected and same_origin:
                     return b"#EXTM3U\n#EXTINF:4,\nfragment.m4s?signature=segment-token", selected
                 raise AssertionError("Requested an unexpected path")
 

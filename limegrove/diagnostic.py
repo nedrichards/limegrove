@@ -163,7 +163,7 @@ def inspect(client, args):
 
     def fetch_child(url):
         try:
-            return client.fetch_manifest_with_url(url)
+            return client.fetch_manifest_with_url(url, same_origin=True)
         except BBCError:
             return None
 

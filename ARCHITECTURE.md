@@ -2,6 +2,14 @@
 
 Limegrove uses Python, PyGObject, GTK4 and libadwaita. The BBC transport, catalogue and selector logic run without GTK, allowing fixtures and a headless diagnostic to exercise the same service entry points as the window. The GTK interface owns navigation and queues network requests off the main thread. SQLite holds saved programmes and per-episode progress. CDN stream addresses are session data.
 
+## HTTP boundaries
+
+The Python transport closes redirect responses without reading their bodies and validates each destination before connecting. It permits up to five redirects for ordinary requests, including top-level CDN changes. Artwork stays on the approved image origin and diagnostic HLS variants stay on the effective master's origin. Initialization requests and the separate, fixed-host UHD client certificate connection reject redirects.
+
+Each Python fetch shares an eight-second budget across redirects, retries and reads, including headers and chunk framing. Workers with a cancellation event recheck it at least every 250 ms while waiting for HTTP data. System DNS resolution, connection setup and TLS handshakes can still delay cancellation. External caption downloads use the parser's 1 MiB limit.
+
+GStreamer fetches playback media independently. In a GNOME 51 SDK test, two HTTP servers on different loopback ports redirected a master playlist from the first server to the second, then a child playlist back to the first. Both redirects were followed and the generated three-second HLS clip played to completion. This test covered HTTP loopback traffic only.
+
 ## Playback decision
 
 The integrated player uses **GStreamer playbin3 and gtk4paintablesink**. Playbin3 pairs adaptive HLS and DASH demuxing with stream collections for track selection, and exposes a pipeline bus for buffering, seek completion and failures. GstPlay also wraps playbin3, but the first implementation uses the pipeline directly to inspect decoder and sink caps and handle stream selection. [GstPlay](https://gstreamer.freedesktop.org/documentation/play/gstplay.html) [playbin3](https://gstreamer.freedesktop.org/documentation/playback/playbin3.html)

@@ -8,7 +8,7 @@ from html import escape, unescape
 from itertools import accumulate
 from xml.etree import ElementTree
 
-_MAX_BYTES = 1024 * 1024
+MAX_CAPTION_BYTES = 1024 * 1024
 _NS = "{http://www.w3.org/ns/ttml#parameter}"
 _CLOCK = re.compile(r"(\d{2,4}):([0-5]\d):([0-5]\d)(?:(\.\d{1,6})|:(\d{2,3})(?:\.(\d{1,4}))?)?")
 _VTT_TIMESTAMP = r"(?:[0-9]{2,4}:)?[0-5][0-9]:[0-5][0-9]\.[0-9]{3}"
@@ -173,7 +173,7 @@ def _ttml(document):
 
 
 def to_webvtt(payload: bytes) -> bytes:
-    if not payload or len(payload) > _MAX_BYTES:
+    if not payload or len(payload) > MAX_CAPTION_BYTES:
         raise SubtitleError("Subtitle file size is unsupported.")
     try:
         document = payload.decode("utf-8-sig")

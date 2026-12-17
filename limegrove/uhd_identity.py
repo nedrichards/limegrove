@@ -4,10 +4,11 @@ import http.client
 import os
 import re
 import ssl
+import time
 from functools import partial
 from pathlib import Path
 
-from .bbc_http import BBCError
+from .bbc_http import BBCError, bind_deadline, remaining
 
 _HOST = "securegate.iplayer.bbc.co.uk"
 _MAX_RESPONSE = 4 * 1024 * 1024
@@ -76,7 +77,10 @@ def _select_with_context(context, version_pid):
     )
     # Keep the client identity on this connection. The selector has no redirects,
     # and catalogue, subtitles and media continue through the ordinary transport.
-    connection = http.client.HTTPSConnection(_HOST, timeout=8, context=context)
+    deadline = time.monotonic() + 8
+    connection = bind_deadline(
+        http.client.HTTPSConnection(_HOST, timeout=remaining(deadline), context=context), deadline
+    )
     try:
         connection.request("GET", path, headers={"User-Agent": "Limegrove/0.1"})
         with connection.getresponse() as response:
@@ -86,6 +90,7 @@ def _select_with_context(context, version_pid):
                     status=response.status,
                 )
             payload = response.read(_MAX_RESPONSE + 1)
+            remaining(deadline)
             if len(payload) > _MAX_RESPONSE:
                 raise BBCError("The BBC UHD selector response exceeded the size limit.")
             return payload

@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 from .bbc_http import BBCError, BBCTransport, safe_url
 from .manifests import ManifestError, parse_manifest
+from .subtitles import MAX_CAPTION_BYTES
 from .uhd_identity import configured_selector
 
 CATALOGUE = "https://ibl.api.bbc.co.uk/ibl/v1"
@@ -176,10 +177,10 @@ class Playback:
 class Transport(Protocol):
     allow_loopback: bool
 
-    def get(self, url: str, *, limit: int = ...) -> bytes: ...
+    def get(self, url: str, *, limit: int = ..., same_origin: bool = ...) -> bytes: ...
 
     def get_with_url(
-        self, url: str, *, limit: int = ..., follow_redirects: bool = ...
+        self, url: str, *, limit: int = ..., follow_redirects: bool = ..., same_origin: bool = ...
     ) -> tuple[bytes, str]: ...
 
 
@@ -887,6 +888,9 @@ class BBCClient:
         url = stream.url if isinstance(stream, Stream) else stream
         return self._http.get(url)
 
+    def fetch_captions(self, url: str) -> bytes:
+        return self._http.get(url, limit=MAX_CAPTION_BYTES)
+
     def fetch_artwork(self, programme: Programme) -> bytes | None:
         url = programme.image_url
         if not url and programme.uhd:
@@ -898,7 +902,7 @@ class BBCClient:
                 return None
         if not _artwork_url_allowed(url):
             return None
-        return self._http.get(url, limit=2 * 1024 * 1024)
+        return self._http.get(url, limit=2 * 1024 * 1024, same_origin=True)
 
     def _resolve_artwork_url(self, programme: Programme) -> str:
         if programme.kind == "programme":
@@ -921,9 +925,11 @@ class BBCClient:
                     )
         return self._episode(programme.pid).image_url
 
-    def fetch_manifest_with_url(self, stream: Stream | str) -> tuple[bytes, str]:
+    def fetch_manifest_with_url(
+        self, stream: Stream | str, *, same_origin=False
+    ) -> tuple[bytes, str]:
         url = stream.url if isinstance(stream, Stream) else stream
-        return self._http.get_with_url(url)
+        return self._http.get_with_url(url, same_origin=same_origin)
 
     def fetch_initialization(self, url: str, *, limit: int) -> bytes:
         data, _ = self._http.get_with_url(url, limit=limit, follow_redirects=False)
