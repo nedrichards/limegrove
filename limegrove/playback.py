@@ -88,6 +88,7 @@ class PlaybackStatus:
     paused: bool = False
     buffering: bool = False
     seeking: bool = False
+    seek_target: float | None = None
     width: int | None = None
     height: int | None = None
     codec: str | None = None
@@ -118,6 +119,10 @@ class PlaybackStatus:
         # A confirmed seek to zero supersedes any earlier resume point.
         return self.position if self.position_known or self.position > 0 else start
 
+    @property
+    def timeline_position(self):
+        return self.position if self.seek_target is None else self.seek_target
+
 
 class PlaybackEngine:
     def __init__(self, picture, on_status, on_finished, *, allow_loopback=False):
@@ -141,7 +146,8 @@ class PlaybackEngine:
         self._volume = 1.0
         self._status = PlaybackStatus()
         self._start = 0.0
-        self._seek_pending = False
+        self._seek_pending = None
+        self._seek_readback = None
         self.on_seeked = None
         self.on_caption = None
         self._initial_preroll = True
@@ -192,7 +198,7 @@ class PlaybackEngine:
         self._url = url
         self._pending_tracks = set(self._track_choices)
         self._restoration_requests.clear()
-        self._status = PlaybackStatus(paused=paused, seeking=start > 0)
+        self._status = PlaybackStatus(paused=paused, seeking=start > 0, seek_target=start or None)
         self._last_video_activity = time.monotonic()
         self._last_frame_counts = (0, 0)
         self._start = max(0.0, start)
@@ -223,7 +229,7 @@ class PlaybackEngine:
             self.stop()
             raise PlaybackError("The playback pipeline could not start.")
         self._live = result == Gst.StateChangeReturn.NO_PREROLL
-        self._timer = GLib.timeout_add(350, self._poll, priority=GLib.PRIORITY_DEFAULT_IDLE)
+        self._sync_polling()
         self._on_status(self._status)
 
     @staticmethod
@@ -265,10 +271,20 @@ class PlaybackEngine:
             self._finish_error(str(error))
         return True
 
-    def stop(self):
+    def _sync_polling(self):
+        if self._status.paused:
+            self._stop_polling()
+        elif self._timer is None:
+            self._timer = GLib.timeout_add(350, self._poll, priority=GLib.PRIORITY_DEFAULT_IDLE)
+
+    def _stop_polling(self):
         if self._timer is not None:
             GLib.source_remove(self._timer)
             self._timer = None
+
+    def stop(self):
+        self._stop_polling()
+        self._cancel_seek_readback()
         if self._bus is not None:
             self._bus.disconnect(self._bus_signal)
             self._bus.remove_signal_watch()
@@ -286,7 +302,7 @@ class PlaybackEngine:
         self._tone_map = None
         self._url = None
         self._subtitle_overlay = None
-        self._seek_pending = False
+        self._seek_pending = None
         self._delivery_start = None
         self._streams.clear()
         self._hls_demuxer = None
@@ -308,6 +324,7 @@ class PlaybackEngine:
         if self._player:
             self._player.set_state(Gst.State.PAUSED)
             self._update(paused=True)
+            self._sync_polling()
             self._refresh_caption()
 
     def resume(self):
@@ -318,23 +335,58 @@ class PlaybackEngine:
             if self._status.paused:
                 self._delivery_start = None
                 self._update(paused=False, delivery=None)
+                self._sync_polling()
                 self._refresh_caption()
 
     def seek(self, seconds):
         if not self._player:
             return False
+        seconds = max(0.0, seconds)
+        if self._initial_preroll or self._seek_pending is not None:
+            # Coalesce input while a previous flush is in flight. Only the
+            # thumb moves until ASYNC_DONE confirms the resulting position.
+            self._update(seeking=True, seek_target=seconds, delivery=None)
+            return True
         accepted = self._player.seek_simple(
             Gst.Format.TIME,
             Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE,
-            int(max(0.0, seconds) * Gst.SECOND),
+            int(seconds * Gst.SECOND),
         )
         if accepted:
-            self._seek_pending = True
+            self._cancel_seek_readback()
+            self._seek_pending = seconds
             self._last_video_activity = time.monotonic()
             self._delivery_start = None
-            self._update(seeking=True, delivery=None)
+            self._update(seeking=True, seek_target=seconds, delivery=None)
             self._refresh_caption()
         return accepted
+
+    def _cancel_seek_readback(self):
+        if self._seek_readback is not None:
+            GLib.source_remove(self._seek_readback)
+            self._seek_readback = None
+
+    def _settle_seek(self, retries):
+        self._seek_readback = None
+        player = self._player
+        seconds = self._query_position()
+        if seconds is None and retries:
+            # A paused pipeline may not yet have a position at ASYNC_DONE.
+            # Retry briefly, without restarting the periodic playback poll.
+            self._seek_readback = GLib.timeout_add(100, self._settle_seek, retries - 1)
+            return GLib.SOURCE_REMOVE
+        if seconds is None:
+            self._update(seeking=False, seek_target=None)
+        else:
+            self._update(position=seconds, position_known=True, seeking=False, seek_target=None)
+            if self.on_seeked:
+                self.on_seeked(seconds)
+        self._refresh_caption()
+        if self._player is player and self._status.paused and not self._status.seeking:
+            # The initial resume seek can be the first chance to read duration
+            # and decoder caps, including when position arrived on a retry.
+            self._poll()
+        return GLib.SOURCE_REMOVE
 
     def set_volume(self, value):
         self._volume = min(1.0, max(0.0, value))
@@ -761,20 +813,24 @@ class PlaybackEngine:
         elif kind == Gst.MessageType.EOS:
             self._finish_eos()
         elif kind == Gst.MessageType.ASYNC_DONE and message.src == self._player:
+            target = self._status.seek_target
             if self._initial_preroll:
                 self._initial_preroll = False
-                if self._start and not self.seek(self._start):
-                    self._update(seeking=False)
-            elif self._seek_pending:
-                self._seek_pending = False
-                seconds = self._query_position()
-                if seconds is None:
-                    self._update(seeking=False)
-                else:
-                    self._update(position=seconds, position_known=True, seeking=False)
-                if seconds is not None and self.on_seeked:
-                    self.on_seeked(seconds)
-            self._refresh_caption()
+                if target is not None and not self.seek(target):
+                    self._update(seeking=False, seek_target=None)
+                self._refresh_caption()
+            elif self._seek_pending is not None:
+                completed, self._seek_pending = self._seek_pending, None
+                if target is not None and target != completed and self.seek(target):
+                    return
+                self._settle_seek(5)
+                return
+            else:
+                self._refresh_caption()
+            if self._status.paused and not self._status.seeking and self._player is message.src:
+                # Paused pipelines have no periodic timer. Refresh once after
+                # preroll, a seek, or another asynchronous state transition.
+                self._poll()
         elif kind == Gst.MessageType.BUFFERING and not self._live:
             buffering = message.parse_buffering() < 100
             if buffering != self._status.buffering:

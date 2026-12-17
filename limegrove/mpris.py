@@ -122,6 +122,9 @@ class MediaControls:
     def update(self, status, title, *, volume=None, seekable=True):
         active = status is not None and title is not None and not status.error
         position = round(status.position * 1_000_000) if active else 0
+        # Relative seeks accumulate from the thumb while Position continues
+        # to describe the last confirmed pipeline reading.
+        self._seek_base = round(status.timeline_position * 1_000_000) if active else 0
         length = round(status.duration * 1_000_000) if active else 0
         state = "Stopped"
         if active:
@@ -199,7 +202,7 @@ class MediaControls:
     def _seek(self, method, arguments):
         length = self._player["Metadata"].unpack()["mpris:length"]
         if method == "Seek":
-            requested = self._player["Position"].unpack() + arguments[0]
+            requested = self._seek_base + arguments[0]
             # A seek past the end has the same effect as Next, which is disabled.
             if requested > length:
                 return

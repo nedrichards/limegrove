@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from struct import pack
@@ -50,6 +51,12 @@ class QuietFiles(SimpleHTTPRequestHandler):
                 return
         if self.path == "/interrupted-00006.m4s":
             self.send_error(503)
+            return
+        if self.path.startswith("/scrub") and self.path.endswith(".ts"):
+            time.sleep(0.08)
+            # A flushing seek cancels downloads from the old segment.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                super().do_GET()
             return
         super().do_GET()
 
@@ -287,6 +294,63 @@ class MediaTest(unittest.TestCase):
         high, low = deliveries[-2:]
         self.assertLess(high.position, low.position)
         return high, low
+
+    def test_paused_scrubbing_lands_on_latest_hls_target_and_retimes_captions(self):
+        from limegrove.playback import PROGRAMME_CAPTIONS
+        from limegrove.subtitles import parse_captions
+
+        self._generate(
+            "320x180",
+            25,
+            "libx264",
+            ["-sc_threshold", "0"],
+            ["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "scrub.m3u8"],
+            duration=10,
+        )
+        loop = self.GLib.MainLoop()
+        captions = []
+        landed = []
+        accepted = []
+        engine = self.engine_type(
+            self.Gtk.Picture(), lambda _status: None, lambda _eos: loop.quit(), allow_loopback=True
+        )
+        self.addCleanup(engine.stop)
+        engine.on_caption = captions.append
+        engine.on_seeked = landed.append
+        engine.play(
+            f"http://127.0.0.1:{self.server.server_port}/scrub.m3u8",
+            paused=True,
+            subtitle_sidecar=parse_captions(
+                b"WEBVTT\n\n00:00.000 --> 00:02.000\nStart\n\n00:06.000 --> 00:08.000\nLast\n"
+            ),
+        )
+
+        def scrub():
+            status = engine._status
+            if not status.duration or not status.subtitle_tracks:
+                return self.GLib.SOURCE_CONTINUE
+            if not accepted:
+                engine.select_subtitle(PROGRAMME_CAPTIONS.index)
+                accepted.extend(engine.seek(2 + step / 10) for step in range(50))
+            elif landed:
+                loop.quit()
+            return self.GLib.SOURCE_CONTINUE
+
+        timer = self.GLib.timeout_add(50, scrub)
+        deadline = self.GLib.timeout_add_seconds(
+            10, lambda: loop.quit() or self.GLib.SOURCE_CONTINUE
+        )
+        try:
+            loop.run()
+        finally:
+            self.GLib.source_remove(timer)
+            self.GLib.source_remove(deadline)
+        self.assertEqual(accepted, [True] * 50)
+        self.assertEqual(len(landed), 1, (engine._status, self.server.requests))
+        self.assertAlmostEqual(landed[0], 6.9, delta=0.2)
+        self.assertEqual(captions[-1], "Last")
+        self.assertTrue(engine._status.paused)
+        self.assertIsNone(engine._timer)
 
     def test_hls_avc_1080p_25_with_ttml(self):
         from limegrove.playback import PROGRAMME_CAPTIONS

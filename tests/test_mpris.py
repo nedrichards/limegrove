@@ -21,7 +21,9 @@ class MediaControlsTest(unittest.TestCase):
         self.addCleanup(controls.close)
         controls.new_track()
         controls.update(
-            SimpleNamespace(position=10.0, duration=60.0, error=None, paused=False),
+            SimpleNamespace(
+                position=10.0, timeline_position=10.0, duration=60.0, error=None, paused=False
+            ),
             "Test episode",
         )
         loop = GLib.MainLoop()

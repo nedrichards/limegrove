@@ -111,6 +111,8 @@ class PlayerView:
         self.inhibitor = 0
         self.active = False
         self.last_checkpoint = 0.0
+        self._checkpoint_attempt = object()
+        self._saved_checkpoint = None
         self.updating = False
         self.last_audio = ()
         self.last_subtitles = ()
@@ -278,6 +280,7 @@ class PlayerView:
 
     def prepare(self, title, item, episodes, *, preserve_tracks=False):
         self.stop()
+        self._checkpoint_attempt = object()
         if not preserve_tracks:
             self.engine.clear_track_choices()
         self.title = title
@@ -479,7 +482,17 @@ class PlayerView:
                 self.status.duration,
                 self.item.image_url,
             )
-            self.window.state_job(lambda state: state.record_progress(*args))
+            key = self._checkpoint_attempt, args
+
+            def write(state):
+                # Only the serial state worker accesses this cache. A forced
+                # close checkpoint can safely follow an identical queued job,
+                # including when the earlier write failed.
+                if self._saved_checkpoint != key:
+                    state.record_progress(*args)
+                    self._saved_checkpoint = key
+
+            self.window.state_job(write)
             self.last_checkpoint = now
 
     def finished(self, ended):
@@ -570,17 +583,18 @@ class PlayerView:
         self.pause_button.update_property([Gtk.AccessibleProperty.LABEL], [label])
         self.pause_button.set_sensitive(not status.error)
         self.updating = True
+        position = status.timeline_position
         if status.duration > 0:
             self.timeline.set_range(0, status.duration)
-            self.timeline.set_value(status.position)
+            self.timeline.set_value(position)
             self.timeline.set_sensitive(self.item is not None)
             self.timeline.update_property(
                 [Gtk.AccessibleProperty.VALUE_TEXT],
-                [f"{self.format_time(status.position)} of {self.format_time(status.duration)}"],
+                [f"{self.format_time(position)} of {self.format_time(status.duration)}"],
             )
         self.updating = False
         self.time_label.set_label(
-            f"{self.format_time(status.position)} / {self.format_time(status.duration)}"
+            f"{self.format_time(position)} / {self.format_time(status.duration)}"
             if self.item
             else "● Live"
         )
@@ -1072,7 +1086,9 @@ class PlayerView:
             self.toggle_pause()
         elif keyval in (Gdk.KEY_Left, Gdk.KEY_Right) and self.item and self.status.duration > 0:
             step = 10 if keyval == Gdk.KEY_Right else -10
-            self.engine.seek(max(0, min(self.status.duration, self.status.position + step)))
+            self.engine.seek(
+                max(0, min(self.status.duration, self.status.timeline_position + step))
+            )
         else:
             return False
         return True
