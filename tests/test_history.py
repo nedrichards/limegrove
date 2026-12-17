@@ -66,6 +66,31 @@ class HistoryTest(GTKWindowTest):
         self.wait_for(home.rows.get_mapped)
         self.assertEqual(home.entries, entries[:3])
 
+    def scroll_to_row(self, rows, index):
+        scroll = rows.get_ancestor(self.Gtk.ScrolledWindow).get_vadjustment()
+        while rows.get_row_at_index(index) is None:
+            last = rows.get_last_child()
+            self.wait_for(
+                lambda last=last: (
+                    last.get_height() > 0 and scroll.get_upper() > scroll.get_page_size()
+                )
+            )
+            scroll.set_value(scroll.get_upper() - scroll.get_page_size())
+            self.wait_for(lambda last=last: rows.get_last_child() is not last)
+
+    def test_short_history_can_grow_past_the_first_batch(self):
+        self.window.set_default_size(360, 360)
+        entries = self.populate(5)
+        self.window.home_history.more.emit("clicked")
+        view = self.window.full_history
+        self.wait_for(lambda: view.entries == entries)
+        for index in range(5, 35):
+            self.state.record_progress(f"m{index:07}", f"Episode {index}", 10, 300)
+        self.window.refresh_continue()
+        self.wait_for(lambda: len(view.entries) == 35)
+        self.scroll_to_row(view.rows, 34)
+        self.assertIsNone(view.rows.get_row_at_index(35))
+
     def test_history_deep_removal_preserves_neighbours(self):
         entries = self.populate(50)
         self.window.home_history.more.emit("clicked")
@@ -73,10 +98,7 @@ class HistoryTest(GTKWindowTest):
         self.wait_for(lambda: view.entries == entries)
         rows = view.rows
         self.assertIsNone(rows.get_row_at_index(49))
-        scroll = rows.get_ancestor(self.Gtk.ScrolledWindow).get_vadjustment()
-        self.wait_for(lambda: scroll.get_upper() > scroll.get_page_size())
-        scroll.set_value(scroll.get_upper() - scroll.get_page_size())
-        self.wait_for(lambda: rows.get_row_at_index(24) is not None)
+        self.scroll_to_row(rows, 25)
         neighbour = rows.get_row_at_index(25)
         self.forget_button(rows.get_row_at_index(24)).emit("clicked")
         self.wait_for(lambda: len(view.entries) == 49)

@@ -309,7 +309,10 @@ class ContinueList:
                 self.body.append(self.empty)
                 self.entries[:] = entries
                 self.rows = self.window.incremental_rows(
-                    self.body, self.entries, lambda rows, item: rows.append(self.make_row(item))
+                    self.body,
+                    self.entries,
+                    lambda rows, item: rows.append(self.make_row(item)),
+                    dynamic=True,
                 )
             else:
                 header = Gtk.Box(spacing=6)
@@ -345,6 +348,9 @@ class ContinueList:
             if focus and (focus is row or focus.is_ancestor(row)):
                 focus_index = index
         count = max(ROW_BATCH_SIZE, len(existing)) if self.full else 3
+        if self.full and len(existing) == len(self.entries) and len(entries) > count:
+            # An already full viewport may have no adjustment change to signal.
+            count += ROW_BATCH_SIZE
         active = self.current_pid()
         keep = set(entries[:count])
         for item, row in existing.items():
@@ -891,7 +897,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         grid.connect("unmap", unmapped)
 
-    def incremental_rows(self, box, entries, add_row):
+    def incremental_rows(self, box, entries, add_row, *, dynamic=False):
         """Append a screenful at a time inside the page's existing scroller."""
         rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         rows.add_css_class("boxed-list")
@@ -909,7 +915,8 @@ class MainWindow(Adw.ApplicationWindow):
                 append()
 
         append()
-        if len(entries) > ROW_BATCH_SIZE:
+        # History may grow beyond its first batch while the page is open.
+        if dynamic or len(entries) > ROW_BATCH_SIZE:
             watch_scroll(rows, extend)
         box.append(rows)
         return rows
