@@ -26,6 +26,7 @@ from .subtitles import SubtitleError, parse_captions  # noqa: E402
 
 APP_VERSION = Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
 
+ROW_BATCH_SIZE = 10
 SECTIONS = (
     ("home", "Home", "go-home-symbolic"),
     ("browse", "Browse", "view-grid-symbolic"),
@@ -229,6 +230,173 @@ def availability_text(iso_date):
     return local_date.strftime("Available until %d %B %Y")
 
 
+class ContinueList:
+    """Three recent items on Home or the paged Continue Watching list."""
+
+    def __init__(self, window, body, *, full=False):
+        self.window = window
+        self.body = body
+        self.full = full
+        self.entries = []
+        self.rows = None
+        self.active = None
+        self.request = 0
+
+    def refresh(self):
+        self.request += 1
+        request = self.request
+
+        def loaded(entries):
+            if request == self.request and (not self.full or self.window.full_history is self):
+                self.render(entries)
+
+        def failed(_message):
+            if request != self.request or (self.full and self.window.full_history is not self):
+                return
+            if self.full and self.rows is None:
+                clear(self.body)
+                notice(
+                    self.body,
+                    "Couldn’t Load Continue Watching",
+                    "Try again later.",
+                    "dialog-error-symbolic",
+                    retry=lambda *_args: self.refresh(),
+                )
+            else:
+                self.window.toast("Couldn’t refresh Continue Watching.")
+
+        limit = -1 if self.full else 4
+        self.window.state_job(lambda state: state.continue_watching(limit=limit), loaded, failed)
+
+    def current_pid(self):
+        item = self.window.player.item
+        return item.pid if self.window.playback_open and item else None
+
+    def make_row(self, entry):
+        active = self.current_pid() == entry.pid
+        subtitle = f"Resume at {self.window.player.format_time(entry.position)}"
+        if active:
+            subtitle += " · Stop playback to forget progress"
+        row = Adw.ActionRow(
+            title=GLib.markup_escape_text(entry.title),
+            subtitle=subtitle,
+            title_lines=2,
+            activatable=True,
+        )
+        forget = icon_button(
+            "list-remove-symbolic",
+            f"Forget Progress for {entry.title}",
+            lambda control: self.forget(control, entry),
+        )
+        forget.set_valign(Gtk.Align.CENTER)
+        forget.add_css_class("flat")
+        forget.set_sensitive(not active)
+        row.add_suffix(forget)
+        row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        row.connect(
+            "activated", lambda _row: self.window.open_programme(programme_reference(entry))
+        )
+        return row
+
+    def render(self, entries):
+        if self.rows is None:
+            clear(self.body)
+            if self.full:
+                self.empty = Adw.StatusPage(
+                    title="Nothing to Continue", icon_name="video-x-generic-symbolic"
+                )
+                self.body.append(self.empty)
+                self.entries[:] = entries
+                self.rows = self.window.incremental_rows(
+                    self.body, self.entries, lambda rows, item: rows.append(self.make_row(item))
+                )
+            else:
+                header = Gtk.Box(spacing=6)
+                title = heading("Continue Watching")
+                title.set_hexpand(True)
+                header.append(title)
+                self.more = button("Show All", self.window.open_history, "flat")
+                self.more.update_property(
+                    [Gtk.AccessibleProperty.LABEL], ["Show All Unfinished Episodes"]
+                )
+                header.append(self.more)
+                self.body.append(header)
+                self.rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+                self.rows.add_css_class("boxed-list")
+                self.body.append(self.rows)
+        if self.full:
+            self.empty.set_visible(not entries)
+        else:
+            self.body.set_visible(bool(entries))
+            self.more.set_visible(len(entries) > 3)
+            entries = entries[:3]
+
+        # Only reconcile already exposed rows. Preserve keyboard focus and the
+        # list's scroll adjustment when forgetting an episode deep in history.
+        focus = self.window.get_focus()
+        focus_index = None
+        existing = {}
+        for index, item in enumerate(self.entries):
+            row = self.rows.get_row_at_index(index)
+            if row is None:
+                break
+            existing[item] = row
+            if focus and (focus is row or focus.is_ancestor(row)):
+                focus_index = index
+        count = max(ROW_BATCH_SIZE, len(existing)) if self.full else 3
+        active = self.current_pid()
+        keep = set(entries[:count])
+        for item, row in existing.items():
+            if item not in keep or (self.active == item.pid) != (active == item.pid):
+                self.rows.remove(row)
+        self.entries[:] = entries
+        self.active = active
+        for index, item in enumerate(entries[:count]):
+            row = existing.get(item)
+            if not row or not row.get_parent():
+                self.rows.insert(self.make_row(item), index)
+            elif row.get_index() != index:
+                self.rows.remove(row)
+                self.rows.insert(row, index)
+        if focus_index is not None and not focus.get_mapped():
+            if entries:
+                self.rows.get_row_at_index(min(focus_index, len(entries) - 1)).grab_focus()
+            else:
+                self.window.navigation.get_visible_page().child_focus(Gtk.DirectionType.TAB_FORWARD)
+
+    def forget(self, control, entry):
+        window = self.window
+        if not control.get_sensitive() or self.current_pid() == entry.pid:
+            return
+        if control.has_focus():
+            control.get_ancestor(Adw.ActionRow).grab_focus()
+        control.set_sensitive(False)
+
+        def failed(_message):
+            control.set_sensitive(self.current_pid() != entry.pid)
+            window.toast("Couldn’t forget viewing progress.")
+
+        def undo(_toast):
+            if self.current_pid() == entry.pid:
+                window.toast("This episode is open in the player.")
+                return
+            window.state_job(
+                lambda state: state.restore_progress(entry),
+                lambda _restored: window.refresh_continue(),
+            )
+
+        def removed(changed):
+            window.refresh_continue()
+            if changed:
+                toast = Adw.Toast(title="Viewing progress forgotten", button_label="Undo")
+                toast.connect("button-clicked", undo)
+                window.overlay.add_toast(toast)
+            else:
+                control.set_sensitive(self.current_pid() != entry.pid)
+
+        window.state_job(lambda state: state.forget_progress(entry), removed, failed)
+
+
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, application, client, state_factory, identity_store):
         super().__init__(
@@ -264,7 +432,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.licence_controls = None
         self.confirmation_dialog = None
         self.pending_confirmation = None
-        self.continue_entries = ()
+        self.full_history = None
         self.saved_entries = None
         self.live_specials_source = 0
         self.live_specials_request = None
@@ -319,6 +487,7 @@ class MainWindow(Adw.ApplicationWindow):
                     orientation=Gtk.Orientation.VERTICAL, spacing=12, visible=False
                 )
                 body.append(self.continue_body)
+                self.home_history = ContinueList(self, self.continue_body)
                 self.featured_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
                 body.append(self.featured_body)
             elif key == "live":
@@ -720,13 +889,12 @@ class MainWindow(Adw.ApplicationWindow):
         """Append a screenful at a time inside the page's existing scroller."""
         rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         rows.add_css_class("boxed-list")
-        batch_size = 10
 
         def append():
             # History can change in place on removal or Undo.
             last = rows.get_last_child()
             start = last.get_index() + 1 if last else 0
-            for item in entries[start : start + batch_size]:
+            for item in entries[start : start + ROW_BATCH_SIZE]:
                 add_row(rows, item)
 
         def extend(adjustment):
@@ -735,21 +903,8 @@ class MainWindow(Adw.ApplicationWindow):
                 append()
 
         append()
-        if len(entries) > batch_size:
+        if len(entries) > ROW_BATCH_SIZE:
             watch_scroll(rows, extend)
-        box.append(rows)
-        return rows
-
-    def list_rows(self, box, items, activate):
-        rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        rows.add_css_class("boxed-list")
-        for title, detail, value in items:
-            row = Adw.ActionRow(title=GLib.markup_escape_text(title), activatable=True)
-            if detail:
-                row.set_subtitle(GLib.markup_escape_text(detail))
-            row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
-            row.connect("activated", lambda _row, item=value: activate(item))
-            rows.append(row)
         box.append(rows)
         return rows
 
@@ -787,26 +942,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         start()
 
-    def render_continue(self, body):
-        def render(entries):
-            entries = tuple(entries)
-            if entries == self.continue_entries:
-                return
-            self.continue_entries = entries
-            clear(body)
-            body.set_visible(bool(entries))
-            if entries:
-                body.append(heading("Continue Watching"))
-                self.list_rows(
-                    body,
-                    (
-                        (item.title, f"Resume at {self.player.format_time(item.position)}", item)
-                        for item in entries
-                    ),
-                    lambda item: self.open_programme(programme_reference(item)),
-                )
-
-        self.state_job(lambda state: state.continue_watching(), render)
+    def open_history(self, *_args):
+        scroll, body = scrolled_content(max_width=880)
+        page = navigation_page("Continue Watching", scroll)
+        page.set_tag("history")
+        self.full_history = ContinueList(self, body, full=True)
+        loading(body)
+        self.navigation.push(page)
 
     def render_home(self, items):
         body = self.featured_body
@@ -1060,16 +1202,25 @@ class MainWindow(Adw.ApplicationWindow):
         self.state_job(lambda state: state.saved(), render, failed)
 
     def refresh_continue(self):
-        self.render_continue(self.continue_body)
+        if self.navigation.get_visible_page_tag() == "history":
+            self.full_history.refresh()
+        else:
+            self.home_history.refresh()
 
     def player_hiding(self, _page):
         self.player.checkpoint(force=True)
-        if self.navigation.get_visible_page() is self.root_page:
+        if (
+            self.navigation.get_visible_page() is self.root_page
+            or self.navigation.get_visible_page_tag() == "history"
+        ):
             self.refresh_continue()
 
     def navigation_changed(self, *_args):
         self.refresh_live_specials()
-        if self.navigation.get_visible_page() is self.root_page:
+        if self.navigation.get_visible_page_tag() == "history":
+            self.refresh_continue()
+        elif self.navigation.get_visible_page() is self.root_page:
+            self.full_history = None
             self.refresh_continue()
             if self.stack.get_visible_child_name() == "saved":
                 self.render_saved()
@@ -1835,7 +1986,7 @@ class MainWindow(Adw.ApplicationWindow):
             pages = [stack.get_item(i) for i in range(stack.get_n_items())]
             if player_page in pages:
                 self.navigation.replace([page for page in pages if page is not player_page])
-            if visible is self.root_page:
+            if visible is self.root_page or self.navigation.get_visible_page_tag() == "history":
                 self.refresh_continue()
 
     def refresh_uhd_identity(self):

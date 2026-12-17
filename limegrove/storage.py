@@ -22,6 +22,7 @@ class Progress:
     position: float
     duration: float
     image_url: str | None
+    updated: str
 
 
 class State:
@@ -49,7 +50,7 @@ class State:
 
     def _write(self, sql, values):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(sql, values)
+            return db.execute(sql, values).rowcount
 
     def _read(self, sql, values=()):
         with closing(sqlite3.connect(self.path)) as db:
@@ -88,18 +89,44 @@ class State:
     def clear_progress(self, pid):
         self._write("DELETE FROM progress WHERE pid=?", (pid,))
 
+    def forget_progress(self, entry: Progress) -> bool:
+        """Only forget the checkpoint the viewer saw, never a newer one."""
+        return bool(
+            self._write(
+                "DELETE FROM progress WHERE pid=? AND updated=? AND position=? AND duration=?",
+                (entry.pid, entry.updated, entry.position, entry.duration),
+            )
+        )
+
+    def restore_progress(self, entry: Progress) -> bool:
+        """Undo a removal at its original place without overwriting subsequent playback."""
+        return bool(
+            self._write(
+                "INSERT INTO progress VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pid) DO NOTHING",
+                (
+                    entry.pid,
+                    entry.title,
+                    entry.position,
+                    entry.duration,
+                    entry.image_url,
+                    entry.updated,
+                ),
+            )
+        )
+
     def progress(self, pid):
         rows = self._read(
-            "SELECT pid,title,position,duration,image_url FROM progress WHERE pid=?", (pid,)
+            "SELECT pid,title,position,duration,image_url,updated FROM progress WHERE pid=?", (pid,)
         )
         return Progress(*rows[0]) if rows else None
 
-    def continue_watching(self):
+    def continue_watching(self, *, limit=-1):
         return [
             Progress(*row)
             for row in self._read(
-                "SELECT pid,title,position,duration,image_url FROM progress "
-                "ORDER BY updated DESC,pid"
+                "SELECT pid,title,position,duration,image_url,updated FROM progress "
+                "ORDER BY updated DESC,pid LIMIT ?",
+                (limit,),
             )
         ]
 
