@@ -478,8 +478,8 @@ class PlayerView:
     def finished(self, ended):
         self.inhibit(False)
         if not ended:
-            if self.item and self.status.width and self.status.position > 0:
-                self.stream_start = self.status.position
+            if self.item:
+                self.stream_start = self.status.retry_position(self.stream_start)
             expired = self.stream is not None and self.stream.is_expired()
             if expired and self._refresh_expired_stream(self.stream, self.status.paused):
                 return

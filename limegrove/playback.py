@@ -82,6 +82,7 @@ class VideoDelivery:
 @dataclass(frozen=True)
 class PlaybackStatus:
     position: float = 0.0
+    position_known: bool = False
     duration: float = 0.0
     paused: bool = False
     buffering: bool = False
@@ -111,6 +112,10 @@ class PlaybackStatus:
     dash_manifest: ManifestReport | None = None
     dash_initialization: dict | None = None
     dash_fragment_protection: bool | None = None
+
+    def retry_position(self, start):
+        # A confirmed seek to zero supersedes any earlier resume point.
+        return self.position if self.position_known or self.position > 0 else start
 
 
 class PlaybackEngine:
@@ -239,7 +244,9 @@ class PlaybackEngine:
             or not (source == self._tone_map or source.has_as_ancestor(self._tone_map))
         ):
             return False
-        start = 0.0 if self._live or self._live_channel else self._status.position or self._start
+        start = (
+            0.0 if self._live or self._live_channel else self._status.retry_position(self._start)
+        )
         try:
             self._start_playback(
                 self._url,
@@ -719,12 +726,11 @@ class PlaybackEngine:
                     self._update(seeking=False)
             elif self._seek_pending:
                 self._seek_pending = False
-                has_position, position = self._player.query_position(Gst.Format.TIME)
-                seconds = position / Gst.SECOND if has_position and position >= 0 else None
-                self._update(
-                    position=seconds if seconds is not None else self._status.position,
-                    seeking=False,
-                )
+                seconds = self._query_position()
+                if seconds is None:
+                    self._update(seeking=False)
+                else:
+                    self._update(position=seconds, position_known=True, seeking=False)
                 if seconds is not None and self.on_seeked:
                     self.on_seeked(seconds)
             self._refresh_caption()
@@ -746,18 +752,33 @@ class PlaybackEngine:
             self._restore_track_choices()
             self._update_selected_tracks()
 
+    def _query_position(self):
+        valid, position = self._player.query_position(Gst.Format.TIME)
+        return position / Gst.SECOND if valid and 0 <= position < Gst.CLOCK_TIME_NONE else None
+
+    def _timing_changes(self):
+        # A flushing seek can temporarily report a position from either segment.
+        # Keep the last settled sample until the pipeline signals ASYNC_DONE.
+        changes = {}
+        if not self._status.seeking and (position := self._query_position()) is not None:
+            changes.update(position=position, position_known=True)
+        valid, duration = self._player.query_duration(Gst.Format.TIME)
+        if valid and 0 < duration < Gst.CLOCK_TIME_NONE:
+            changes["duration"] = duration / Gst.SECOND
+        return changes
+
     def _finish_eos(self):
         if not (self._live or self._live_channel):
             # An adaptive demuxer can send EOS after exhausting fragment retries.
-            status = self._status
-            have_duration, duration = self._player.query_duration(Gst.Format.TIME)
-            have_position, position = self._player.query_position(Gst.Format.TIME)
-            duration = (
-                max(status.duration, duration / Gst.SECOND) if have_duration else status.duration
-            )
-            position = position / Gst.SECOND if have_position and position >= 0 else status.position
-            if duration - position > _EOS_TOLERANCE:
-                self._status = replace(status, duration=duration, position=position)
+            changes = self._timing_changes()
+            changes["duration"] = max(self._status.duration, changes.get("duration", 0))
+            self._status = status = replace(self._status, **changes)
+            # Without a known end or a settled position, recover rather than
+            # clearing progress and advancing to another episode.
+            if not status.duration or status.seeking or not status.position_known:
+                self._finish_error("The player could not confirm the end of the programme.")
+                return
+            if status.duration - status.position > _EOS_TOLERANCE:
                 self._finish_error("The stream ended before the programme finished.")
                 return
         self.stop()
@@ -851,11 +872,8 @@ class PlaybackEngine:
             self._finish_error("The stream stopped sending video.")
             return GLib.SOURCE_REMOVE
 
-        has_position, position = self._player.query_position(Gst.Format.TIME)
-        has_duration, duration = self._player.query_duration(Gst.Format.TIME)
         changes = {
-            "position": max(0, position) / Gst.SECOND if has_position else 0.0,
-            "duration": max(0, duration) / Gst.SECOND if has_duration else 0.0,
+            **self._timing_changes(),
             "delivery": None,
             "dash_manifest": self._dash_manifest,
             "dash_initialization": self._dash_initialization,

@@ -116,7 +116,7 @@ def descendants(widget):
 
 
 @unittest.skipUnless(os.environ.get("LIMEGROVE_UI_TESTS") == "1", "requires GTK")
-class GTKTest(unittest.TestCase):
+class GTKWindowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from gi.repository import Gio, GLib
@@ -180,6 +180,8 @@ class GTKTest(unittest.TestCase):
             and item.get_propagation_phase() == phase
         )
 
+
+class GTKTest(GTKWindowTest):
     def test_discovery_detail_artwork_layout_and_special_stream(self):
         self.wait_for(lambda: self.has_label(self.client.episode.title))
         featured = next(
