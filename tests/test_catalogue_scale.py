@@ -12,6 +12,43 @@ class CatalogueScaleTest(GTKWindowTest):
         self.window.set_default_size(480, 600)
         self.wait_for(lambda: self.window.compact_layout and self.window.get_width() == 480)
 
+    def test_series_switch_and_scroll_keep_quick_play_and_order(self):
+        from limegrove.ui import navigation_page, scrolled_content
+
+        items = [
+            replace(
+                self.client.episode,
+                pid=f"m{i:07d}",
+                subtitle=f"Episode {i}",
+                series_title="Series 1" if i < 500 else "Series 2",
+            )
+            for i in range(502)
+        ]
+        scroll, body = scrolled_content()
+        self.window.episode_list(body, items[0], items)
+        page = navigation_page("Series", scroll)
+        self.window.navigation.push(page)
+        adjustment = scroll.get_vadjustment()
+        self.wait_for(lambda: adjustment.get_upper() > adjustment.get_page_size())
+        rows = next(w for w in self.widgets() if isinstance(w, self.Gtk.ListBox))
+        self.assertIsNone(rows.get_row_at_index(100))
+        last = rows.get_last_child()
+        last.grab_focus()
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+        self.wait_for(lambda: rows.get_last_child() is not last)
+        self.assertTrue(last.has_focus())
+        more = last.get_next_sibling()
+        index = more.get_index()
+        self.assertEqual(more.get_title(), f"Episode {index}")
+        play = next(w for w in self.widgets(more) if isinstance(w, self.Gtk.Button))
+        with patch.object(self.window, "play_episode") as start:
+            play.emit("clicked")
+            start.assert_called_once_with(items[index], items)
+        chooser = next(w for w in self.widgets() if isinstance(w, self.Gtk.DropDown))
+        chooser.set_selected(1)
+        self.wait_for(lambda: self.has_label("Episode 501"))
+        self.assertFalse(self.has_label("Episode 0"))
+
     def test_long_grid_bounds_pictures_and_reuses_visible_artwork_on_return(self):
         from gi.repository import GdkPixbuf
 

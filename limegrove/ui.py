@@ -716,6 +716,30 @@ class MainWindow(Adw.ApplicationWindow):
 
         grid.connect("unmap", unmapped)
 
+    def incremental_rows(self, box, entries, add_row):
+        """Append a screenful at a time inside the page's existing scroller."""
+        rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        rows.add_css_class("boxed-list")
+        batch_size = 10
+
+        def append():
+            # History can change in place on removal or Undo.
+            last = rows.get_last_child()
+            start = last.get_index() + 1 if last else 0
+            for item in entries[start : start + batch_size]:
+                add_row(rows, item)
+
+        def extend(adjustment):
+            viewport = adjustment.get_page_size()
+            if viewport > 0 and adjustment.get_upper() - adjustment.get_value() <= 1.5 * viewport:
+                append()
+
+        append()
+        if len(entries) > batch_size:
+            watch_scroll(rows, extend)
+        box.append(rows)
+        return rows
+
     def list_rows(self, box, items, activate):
         rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         rows.add_css_class("boxed-list")
@@ -1519,41 +1543,38 @@ class MainWindow(Adw.ApplicationWindow):
         entries = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.append(entries)
 
+        def add_row(rows, episode):
+            title = episode.subtitle or episode.title
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title), activatable=True)
+            detail = " · ".join(
+                part
+                for part in (episode.duration, "Listed in Ultra HD" if episode.uhd else "")
+                if part
+            )
+            if detail:
+                row.set_subtitle(GLib.markup_escape_text(detail))
+            row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+
+            def activate(_row):
+                if episode.pid != details.pid:
+                    self.open_programme(episode)
+                else:
+                    self.play_episode(episode, episodes)
+
+            row.connect("activated", activate)
+            if episode.versions:
+                action = icon_button(
+                    "media-playback-start-symbolic",
+                    f"Play {title}",
+                    lambda _button: self.play_episode(episode, episodes),
+                )
+                action.set_valign(Gtk.Align.CENTER)
+                row.add_prefix(action)
+            rows.append(row)
+
         def render(selected):
             clear(entries)
-            rows = self.list_rows(
-                entries,
-                (
-                    (
-                        episode.subtitle or episode.title,
-                        " · ".join(
-                            part
-                            for part in (
-                                episode.duration,
-                                "Listed in Ultra HD" if episode.uhd else "",
-                            )
-                            if part
-                        ),
-                        episode,
-                    )
-                    for episode in series[selected]
-                ),
-                lambda episode: (
-                    self.open_programme(episode)
-                    if episode.pid != details.pid
-                    else self.play_episode(episode, episodes)
-                ),
-            )
-
-            for index, episode in enumerate(series[selected]):
-                if episode.versions:
-                    action = icon_button(
-                        "media-playback-start-symbolic",
-                        f"Play {episode.subtitle or episode.title}",
-                        lambda _button, value=episode: self.play_episode(value, episodes),
-                    )
-                    action.set_valign(Gtk.Align.CENTER)
-                    rows.get_row_at_index(index).add_prefix(action)
+            self.incremental_rows(entries, series[selected], add_row)
 
         names = list(series)
         index = names.index(details.series_title) if details.series_title in series else 0
