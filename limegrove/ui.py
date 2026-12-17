@@ -16,7 +16,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import APP_ID  # noqa: E402
-from .bbc import RED_BUTTON, BBCClient, BBCError, Programme, parse_pid  # noqa: E402
+from .bbc import RED_BUTTON, BBCClient, BBCError, Programme, search_reference  # noqa: E402
 from .capabilities import detect_video_capabilities  # noqa: E402
 from .identity_store import UHDIdentityStore  # noqa: E402
 from .playback import vulkan_sdr_requested  # noqa: E402
@@ -149,7 +149,9 @@ def scrolled_content(max_width=1140):
 
 
 def notice(box, title, description, icon, *, retry=None):
-    page = Adw.StatusPage(title=title, description=description, icon_name=icon)
+    page = Adw.StatusPage(
+        title=title, description=GLib.markup_escape_text(description), icon_name=icon
+    )
     if retry:
         page.set_child(button("Try Again", retry, "pill"))
     box.append(page)
@@ -1103,6 +1105,11 @@ class MainWindow(Adw.ApplicationWindow):
                 )
                 return
             scroll.get_vadjustment().set_value(0)
+            try:
+                reference = search_reference(query)
+            except BBCError as error:
+                notice(body, "Unsupported Link", str(error), "system-search-symbolic")
+                return
             loading(body)
 
             def success(items):
@@ -1116,24 +1123,19 @@ class MainWindow(Adw.ApplicationWindow):
                         body, "Search Unavailable", message, "network-error-symbolic", retry=changed
                     )
 
+            def lookup():
+                if reference:
+                    try:
+                        return (self.client.programme(reference),)
+                    except BBCError as error:
+                        if not error.unavailable or "://" in reference:
+                            raise
+                return self.client.search(query)
+
             def start():
                 nonlocal source, pending
                 source = 0
                 if not self.closed and content.get_root() is not None:
-                    try:
-                        pid = parse_pid(query)
-                    except BBCError:
-                        lookup = partial(self.client.search, query)
-                    else:
-
-                        def lookup():
-                            try:
-                                return (self.client.programme(query),)
-                            except BBCError as error:
-                                if not error.unavailable or query != pid:
-                                    raise
-                            return self.client.search(query)
-
                     pending = self.submit(lookup, success, failure, executor=self.search_work)
                 return GLib.SOURCE_REMOVE
 

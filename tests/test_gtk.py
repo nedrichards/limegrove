@@ -460,6 +460,30 @@ class GTKTest(GTKWindowTest):
         self.wait_for(lambda: self.has_label("Ocean Fixture"))
         self.assertNotIn(link, self.client.searches)
 
+    def test_search_rejects_private_links_and_renders_titles_literally(self):
+        self.window.open_search()
+        search = next(w for w in self.widgets() if isinstance(w, self.Gtk.SearchEntry))
+        with patch.object(self.client, "programme", return_value=self.client.episode) as detail:
+            for query in ("https:/", "https://example.invalid/invite?key=synthetic"):
+                search.set_text(query)
+                self.assertTrue(self.has_label("Unsupported Link"))
+                search.emit("activate")
+                self.assertTrue(self.has_label("Unsupported Link"))
+            detail.assert_not_called()
+            self.assertEqual(self.client.searches, [])
+            search.set_text("https://bbc.com/iplayer/episode/m0123456/title?q=synthetic#part")
+            self.wait_for(lambda: self.has_label(self.client.episode.title))
+            detail.assert_called_once_with("https://www.bbc.co.uk/iplayer/episode/m0123456")
+        for title in ("Tom & Jerry", "<b>Programme</b>", "1 < 2 > 0"):
+            search.set_text(title)
+            self.wait_for(
+                lambda title=title: any(
+                    isinstance(w, self.Gtk.Label)
+                    and w.get_text() == f"No programmes found for “{title}”."
+                    for w in self.widgets()
+                )
+            )
+
     def test_browse_search_and_category_navigation(self):
         self.window.stack.set_visible_child_name("browse")
         browse = self.window.bodies["browse"]

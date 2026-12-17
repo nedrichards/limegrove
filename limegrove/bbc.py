@@ -27,6 +27,11 @@ ARTWORK_HOSTS = {"ichef.bbci.co.uk"}
 PID = re.compile("[a-z0-9]{8}")
 KEY = re.compile("[a-z0-9][a-z0-9_-]{0,63}")
 URL_PID = re.compile(r"/(?:iplayer/(episode|episodes)|programmes)/([a-z0-9]{8})(?:/|$)")
+_LINK = re.compile(
+    r"//|\b(?:https?|www)(?:[.:/]|$)|\b[a-z][a-z0-9+.-]*:\S|"
+    r"\b(?:localhost|[\w-]+\.[a-z]{2,}|\d+(?:\.\d+){3})(?:[/:?#]|$)",
+    re.I,
+)
 EPISODE_NUMBER = re.compile(r"(?:Episode (\d+)\b|(\d+)\.)", re.I)
 RESERVED_SERIES = re.compile(r"(?:Series|Season) \d+|\d{4}", re.I)
 STANDARD_VERSION_KINDS = {"editorial", "original", "technical-replacement"}
@@ -59,6 +64,23 @@ def _programme_ref(value: str) -> tuple[str, str]:
 
 def parse_pid(value: str) -> str:
     return _programme_ref(value)[0]
+
+
+def search_reference(query: str) -> str | None:
+    """Return a minimal programme reference or None for an ordinary title."""
+    if PID.fullmatch(query):
+        return query
+    if not _LINK.search(query):
+        return None
+    try:
+        pid, kind = _programme_ref(query)
+    except BBCError:
+        raise BBCError(
+            "Enter a programme title or a BBC iPlayer programme or episode link."
+        ) from None
+    # Keep explicit links distinct from ambiguous eight-character titles.
+    path = {"episode": "iplayer/episode", "programme": "iplayer/episodes", "unknown": "programmes"}
+    return f"{WEBSITE}/{path[kind]}/{pid}"
 
 
 @dataclass(frozen=True)
@@ -507,6 +529,8 @@ class BBCClient:
             return ()
         if len(query) > 200:
             raise BBCError("Search terms must be 200 characters or fewer.")
+        if _LINK.search(query):
+            raise BBCError("Enter a programme title.")
         response = self._get_json("new-search", q=query, size=30, sort="relevance", start=0)
         return self._entries(_items(_dictionary(response.get("new_search")).get("results")))
 
