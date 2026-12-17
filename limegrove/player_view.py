@@ -351,7 +351,10 @@ class PlayerView:
             except PlaybackError as error:
                 error_message = str(error)
             else:
-                if self.stream is candidate:
+                if (
+                    self.stream is candidate
+                    and self.window.navigation.get_visible_page() is self.page
+                ):
                     self.video.grab_focus()
                 return
         if not self._try_standard(paused):
@@ -379,6 +382,7 @@ class PlayerView:
 
     def show_error(self, message, retry=None):
         self.stop()
+        self.window.set_background_title(f"Playback unavailable · {self.title}")
         self.feedback.add_css_class("osd")
         notice(self.feedback, "Playback Unavailable", message, "dialog-error-symbolic", retry=retry)
         self.feedback.set_visible(True)
@@ -513,7 +517,7 @@ class PlayerView:
             if generation != self.window.play_generation:
                 return
             if autoplay and (upcoming := self.next_episode(item, episodes)):
-                self.window.play_episode(upcoming, episodes)
+                self.window.play_episode(upcoming, episodes, foreground=False)
             else:
                 self.window.stop_playback()
 

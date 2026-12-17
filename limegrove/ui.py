@@ -1259,6 +1259,12 @@ class MainWindow(Adw.ApplicationWindow):
         bar.append(icon_button("media-playback-stop-symbolic", "Stop Playback", self.stop_playback))
         return bar
 
+    def set_background_title(self, title):
+        self.background_title.set_label(title)
+        self.background_open.update_property(
+            [Gtk.AccessibleProperty.LABEL], [f"Open Player: {title}"]
+        )
+
     def refresh_background_playback(self):
         self.playback_bar.set_visible(
             self.playback_open and self.navigation.get_visible_page() is not self.player.page
@@ -1822,7 +1828,7 @@ class MainWindow(Adw.ApplicationWindow):
             failed,
         )
 
-    def play_episode(self, item, episodes=(), *, restart=False, version_pid=None):
+    def play_episode(self, item, episodes=(), *, restart=False, version_pid=None, foreground=True):
         def play():
             if not restart and self.player.item and self.player.item.pid == item.pid:
                 self.player.checkpoint(force=True)
@@ -1837,6 +1843,7 @@ class MainWindow(Adw.ApplicationWindow):
                         item=item,
                         start=progress.position if progress else 0.0,
                         episodes=episodes,
+                        foreground=foreground,
                     )
 
             def failed(_message):
@@ -1879,6 +1886,7 @@ class MainWindow(Adw.ApplicationWindow):
         refresh_expired=True,
         preserve_tracks=False,
         standard_after_uhd_failure=False,
+        foreground=True,
     ):
         self.play_generation += 1
         generation = self.play_generation
@@ -1919,6 +1927,7 @@ class MainWindow(Adw.ApplicationWindow):
                 episodes=episodes,
                 paused=paused,
                 refresh_expired=expired_stream is None,
+                foreground=expired_stream is None,
                 preserve_tracks=True,
                 standard_after_uhd_failure=standard_after_uhd_failure,
             )
@@ -1944,6 +1953,7 @@ class MainWindow(Adw.ApplicationWindow):
                         episodes=episodes,
                         preserve_tracks=True,
                         standard_after_uhd_failure=True,
+                        foreground=False,
                     )
                 self.player.play_streams(
                     playback,
@@ -1965,11 +1975,16 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.player.prepare(title, item, episodes, preserve_tracks=preserve_tracks)
         self.playback_open = True
-        self.background_title.set_label(title)
-        self.background_open.update_property(
-            [Gtk.AccessibleProperty.LABEL], [f"Open Player: {title}"]
-        )
-        self.show_player()
+        self.set_background_title(title)
+        if foreground:
+            self.show_player()
+        else:
+            self.refresh_background_playback()
+            if (
+                self.navigation.get_visible_page() is self.root_page
+                or self.navigation.get_visible_page_tag() == "history"
+            ):
+                self.refresh_continue()
         self.submit(fetch, play, failed, denied=denied)
 
     def stop_playback(self, *_args):
