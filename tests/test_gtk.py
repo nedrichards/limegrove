@@ -338,8 +338,11 @@ class GTKTest(GTKWindowTest):
         self.assertEqual(requests, [1, 2])
         self.assertIsNone(grid.get_child_at_index(24))
 
+        self.assertTrue(self.has_label("Temporary failure."))
+        self.assertTrue(more.grab_focus())
         more.emit("clicked")
         self.wait_for(lambda: grid.get_child_at_index(24) is not None and not more.get_visible())
+        self.assertTrue(grid.get_child_at_index(24).get_child().has_focus())
         self.assertEqual(requests, [1, 2, 2])
         self.assertIsNone(grid.get_child_at_index(25))
         self.assertIs(self.window.navigation.get_visible_page(), page)

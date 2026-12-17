@@ -1,5 +1,6 @@
 """Native catalogue, discovery, and programme navigation."""
 
+from bisect import bisect_left
 from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -135,6 +136,47 @@ def copy(text, *, style="", lines=0):
 def clear(box):
     while child := box.get_first_child():
         box.remove(child)
+
+
+def watch_scroll(widget, update):
+    """Coalesce scroll and allocation changes while a widget is on screen."""
+    handlers = []
+    source = 0
+
+    def changed(adjustment):
+        nonlocal source
+        if not source:
+            source = GLib.idle_add(dispatch, adjustment)
+
+    def dispatch(adjustment):
+        nonlocal source
+        source = 0
+        if widget.get_mapped():
+            update(adjustment)
+        return GLib.SOURCE_REMOVE
+
+    def mapped(_widget):
+        scroll = widget.get_ancestor(Gtk.ScrolledWindow)
+        if scroll is not None:
+            adjustment = scroll.get_vadjustment()
+            for signal in ("changed", "value-changed"):
+                handlers.append((adjustment, adjustment.connect(signal, changed)))
+            changed(adjustment)
+
+    def unmapped(_widget):
+        nonlocal source
+        for adjustment, handler in handlers:
+            adjustment.disconnect(handler)
+        handlers.clear()
+        if source:
+            GLib.source_remove(source)
+            source = 0
+
+    widget.connect("map", mapped)
+    widget.connect("unmap", unmapped)
+    if widget.get_mapped():
+        mapped(widget)
+    return changed
 
 
 def scrolled_content(max_width=1140):
@@ -384,7 +426,7 @@ class MainWindow(Adw.ApplicationWindow):
     def toast(self, text):
         self.overlay.add_toast(Adw.Toast(title=text))
 
-    def artwork(self, item, *, width=128):
+    def artwork(self, item, *, width=128, watch=None):
         frame = Gtk.AspectFrame(
             ratio=16 / 9, obey_child=False, accessible_role=Gtk.AccessibleRole.PRESENTATION
         )
@@ -400,9 +442,6 @@ class MainWindow(Adw.ApplicationWindow):
         view.add_overlay(placeholder)
         view.set_can_target(False)
         frame.set_child(view)
-        if not item.image_url and not item.uhd:
-            return frame
-
         key = None
 
         def show(texture):
@@ -417,10 +456,11 @@ class MainWindow(Adw.ApplicationWindow):
                 if not listeners and future.cancel():
                     del self.artwork_requests[key]
             key = None
+            show(None)
 
         def mapped(*_args):
             nonlocal key
-            if self.closed or not frame.get_mapped():
+            if self.closed or not frame.get_mapped() or not (item.image_url or item.uhd):
                 return
             pixels = width * frame.get_scale_factor()
             requested = (item.image_url or item.pid, pixels)
@@ -434,9 +474,12 @@ class MainWindow(Adw.ApplicationWindow):
             else:
                 self.request_artwork(key, item, pixels, show)
 
-        frame.connect("map", mapped)
+        if watch is None:
+            frame.connect("map", mapped)
+        else:
+            watch((mapped, unmapped))
         frame.connect("unmap", unmapped)
-        frame.connect("notify::scale-factor", mapped)
+        frame.connect("notify::scale-factor", lambda *_: mapped() if key else None)
         return frame
 
     def request_artwork(self, key, item, width, show):
@@ -474,11 +517,11 @@ class MainWindow(Adw.ApplicationWindow):
 
         future.add_done_callback(lambda _future: GLib.idle_add(receive))
 
-    def card(self, item):
+    def card(self, item, watch=None):
         panel = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, accessible_role=Gtk.AccessibleRole.PRESENTATION
         )
-        panel.append(self.artwork(item, width=156))
+        panel.append(self.artwork(item, width=156, watch=watch))
         details = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True, valign=Gtk.Align.CENTER
         )
@@ -522,6 +565,35 @@ class MainWindow(Adw.ApplicationWindow):
         batch_size = 24
         index = batch_size
         seen = set()
+        images = []
+        visible = set()
+
+        def update_artwork(adjustment):
+            # FlowBox cells stay mapped even outside the viewport. Locate the
+            # visible rows plus one screen of prefetch on either side.
+            nonlocal visible
+            viewport = adjustment.get_page_size()
+            if not images or viewport <= 0:
+                return
+            content = grid.get_ancestor(Gtk.Viewport).get_child()
+
+            def top(index):
+                cell = grid.get_child_at_index(index)
+                return cell.compute_bounds(content)[1].get_y()
+
+            indices = range(len(images))
+            y = adjustment.get_value()
+            start = bisect_left(indices, y - viewport, key=top)
+            end = bisect_left(indices, y + 2 * viewport, key=top)
+            current = set(range(max(0, start - 2), end))
+            for i in visible - current:
+                images[i][1]()
+            for i in sorted(current - visible):
+                images[i][0]()
+            visible = current
+
+        grid.connect("unmap", lambda *_: visible.clear())
+        watch_scroll(grid, update_artwork)
 
         def append(entries):
             first = None
@@ -529,7 +601,7 @@ class MainWindow(Adw.ApplicationWindow):
                 if item.pid in seen:
                     continue
                 seen.add(item.pid)
-                card = self.card(item)
+                card = self.card(item, images.append)
                 grid.append(Gtk.FlowBoxChild(child=card, focusable=False))
                 if first is None:
                     first = card
@@ -544,8 +616,10 @@ class MainWindow(Adw.ApplicationWindow):
         page = box.get_ancestor(Adw.NavigationPage)
         pending = None
         empty_pages = 0
-        check_source = 0
-        handlers = ()
+        focus_after_load = False
+        feedback = copy("", style="dim-label")
+        feedback.set_visible(False)
+        box.append(feedback)
         spinner = Adw.Spinner(halign=Gtk.Align.CENTER, visible=False)
         spinner.update_property([Gtk.AccessibleProperty.LABEL], ["Loading Programmes"])
         box.append(spinner)
@@ -561,7 +635,9 @@ class MainWindow(Adw.ApplicationWindow):
             pending = None
             if current():
                 spinner.set_visible(False)
-                more.set_tooltip_text(message)
+                feedback.set_label(message)
+                feedback.set_visible(True)
+                more.update_property([Gtk.AccessibleProperty.DESCRIPTION], [message])
                 more.set_sensitive(True)
                 more.set_visible(True)
 
@@ -577,22 +653,27 @@ class MainWindow(Adw.ApplicationWindow):
             next_page = following
             first = append(entries)
             empty_pages = empty_pages + 1 if first is None else 0
-            if first is not None and more.has_focus():
-                first.grab_focus()
+            if first is not None and focus_after_load and grid.get_mapped():
+                if self.get_focus() in (more, None):
+                    first.grab_focus()
             spinner.set_visible(False)
             more.set_visible(first is None and following is not None and empty_pages >= 8)
             if more.get_visible():
-                more.set_tooltip_text("Continue past empty pages.")
+                feedback.set_label("No new programmes on these pages.")
+                feedback.set_visible(True)
                 more.set_sensitive(True)
             elif following is not None:
-                queue_check()
+                queue_check(adjustment)
             elif following is None and not seen:
                 notice(box, "No Programmes", "Try another collection.", "video-x-generic-symbolic")
 
         def request(*_args):
-            nonlocal pending
+            nonlocal pending, focus_after_load
             if pending is not None or next_page is None or not grid.get_mapped():
                 return
+            focus_after_load = more.has_focus()
+            feedback.set_visible(False)
+            more.reset_property(Gtk.AccessibleProperty.DESCRIPTION)
             more.set_sensitive(False)
             spinner.set_visible(True)
             pending = self.submit(partial(load_page, next_page), loaded, failure)
@@ -607,9 +688,8 @@ class MainWindow(Adw.ApplicationWindow):
         more.set_visible(False)
         box.append(more)
 
-        def check():
-            nonlocal check_source, index
-            check_source = 0
+        def check(adjustment):
+            nonlocal index
             viewport = adjustment.get_page_size()
             if (
                 not grid.get_mapped()
@@ -625,34 +705,16 @@ class MainWindow(Adw.ApplicationWindow):
                 request()
             return GLib.SOURCE_REMOVE
 
-        def queue_check(*_args):
-            nonlocal check_source
-            if not check_source:
-                check_source = GLib.idle_add(check)
-
-        def mapped(*_args):
-            nonlocal handlers
-            handlers = tuple(
-                adjustment.connect(signal, queue_check) for signal in ("changed", "value-changed")
-            )
-            queue_check()
+        queue_check = watch_scroll(grid, check)
 
         def unmapped(*_args):
-            nonlocal check_source, pending
-            for handler in handlers:
-                adjustment.disconnect(handler)
-            if check_source:
-                GLib.source_remove(check_source)
-                check_source = 0
+            nonlocal pending
             if pending is not None and pending.cancel():
                 pending = None
                 spinner.set_visible(False)
                 more.set_sensitive(True)
 
-        grid.connect("map", mapped)
         grid.connect("unmap", unmapped)
-        if grid.get_mapped():
-            mapped()
 
     def list_rows(self, box, items, activate):
         rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
