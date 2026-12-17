@@ -57,6 +57,7 @@ class Track:
 
 
 PROGRAMME_CAPTIONS = Track(-1, "Programme Captions", ("programme captions", ""))
+LOADING_CAPTIONS = replace(PROGRAMME_CAPTIONS, label="Programme Captions (Loading…)")
 
 
 def _track_identity(name, language):
@@ -161,6 +162,7 @@ class PlaybackEngine:
         self._live = False
         self._live_channel = False
         self._subtitle_sidecar = None
+        self._caption_loading = False
         self._sidecar_selected = False
         self._caption_text = ""
         self._caption_timer = None
@@ -247,6 +249,7 @@ class PlaybackEngine:
         start = (
             0.0 if self._live or self._live_channel else self._status.retry_position(self._start)
         )
+        loading = self._caption_loading
         try:
             self._start_playback(
                 self._url,
@@ -256,6 +259,8 @@ class PlaybackEngine:
                 use_tone_map=False,
                 live=self._live_channel,
             )
+            if loading:
+                self.expect_captions()
         except PlaybackError as error:
             self._finish_error(str(error))
         return True
@@ -275,6 +280,7 @@ class PlaybackEngine:
             self._sink = None
             self._picture.set_paintable(None)
         self._subtitle_sidecar = None
+        self._caption_loading = False
         self._sidecar_selected = False
         self._refresh_caption()
         self._tone_map = None
@@ -339,11 +345,42 @@ class PlaybackEngine:
         if self._select(Gst.StreamType.AUDIO, index):
             self._remember_track(Gst.StreamType.AUDIO, self._status.audio_tracks, index)
 
+    def expect_captions(self):
+        if self._player is None:
+            return
+        self._caption_loading = True
+        choice = self._track_choices.get(Gst.StreamType.TEXT)
+        self._sidecar_selected = choice in (None, PROGRAMME_CAPTIONS.identity)
+        if self._sidecar_selected:
+            self._pending_tracks.discard(Gst.StreamType.TEXT)
+        if self._subtitle_overlay is not None:
+            self._sync_subtitle_visibility(self._subtitle_overlay)
+        self._update(subtitle_tracks=(LOADING_CAPTIONS, *self._status.subtitle_tracks))
+        self._update_selected_tracks()
+
+    def attach_captions(self, timeline):
+        """Replace the loading track without changing a later manual selection."""
+        if self._player is None or not self._caption_loading:
+            return False
+        self._caption_loading = False
+        self._subtitle_sidecar = timeline
+        requested = self._show_subtitles and self._sidecar_selected
+        embedded = tuple(
+            t for t in self._status.subtitle_tracks if t.index != PROGRAMME_CAPTIONS.index
+        )
+        if timeline is None:
+            self._sidecar_selected = False
+            if self._subtitle_overlay is not None:
+                self._sync_subtitle_visibility(self._subtitle_overlay)
+        self._update(subtitle_tracks=(PROGRAMME_CAPTIONS, *embedded) if timeline else embedded)
+        self._update_selected_tracks()
+        return requested
+
     def select_subtitle(self, index):
         if self._player is None:
             return
         sidecar = index == PROGRAMME_CAPTIONS.index
-        if sidecar and self._subtitle_sidecar is None:
+        if sidecar and self._subtitle_sidecar is None and not self._caption_loading:
             return
         if index is not None and not sidecar and not self._select(Gst.StreamType.TEXT, index):
             return
@@ -373,6 +410,8 @@ class PlaybackEngine:
                     delay = max(10, min(60_000, ceil((boundary - seconds) * 1000)))
             else:
                 delay = 100
+        if self._caption_loading and self._status.subtitle_index == PROGRAMME_CAPTIONS.index:
+            text = "Loading programme captions…"
         if text != self._caption_text:
             self._caption_text = text
             if self.on_caption is not None:
@@ -609,6 +648,8 @@ class PlaybackEngine:
                 dash_label = f"{language} · {dash_label}"
             metadata.append((stream_id, title or dash_label, language))
         labels = audio_track_labels(metadata)
+        if self._caption_loading:
+            subtitles.insert(0, LOADING_CAPTIONS)
         self._update(
             audio_tracks=tuple(
                 Track(index, label, identity)

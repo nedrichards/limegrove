@@ -18,6 +18,7 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  #
 
 from . import APP_ID  # noqa: E402
 from .bbc import RED_BUTTON, BBCClient, BBCError, Programme, search_reference  # noqa: E402
+from .bbc_http import check_cancelled, request_scope  # noqa: E402
 from .capabilities import detect_video_capabilities  # noqa: E402
 from .identity_store import UHDIdentityStore  # noqa: E402
 from .playback import vulkan_sdr_requested  # noqa: E402
@@ -417,6 +418,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.uhd_description = None
         self.work = ThreadPoolExecutor(max_workers=4, thread_name_prefix="catalogue")
         self.search_work = ThreadPoolExecutor(max_workers=2, thread_name_prefix="search")
+        self.playback_work = ThreadPoolExecutor(max_workers=2, thread_name_prefix="playback")
+        self.caption_work = ThreadPoolExecutor(max_workers=1, thread_name_prefix="captions")
+        self.play_cancel = Event()
+        self.play_pending = None
+        self.caption_pending = None
         self.storage = ThreadPoolExecutor(max_workers=1, thread_name_prefix="state")
         self.state_factory = state_factory
         self._state = None
@@ -1830,10 +1836,11 @@ class MainWindow(Adw.ApplicationWindow):
 
     def play_episode(self, item, episodes=(), *, restart=False, version_pid=None, foreground=True):
         def play():
-            if not restart and self.player.item and self.player.item.pid == item.pid:
-                self.player.checkpoint(force=True)
-            self.play_generation += 1
-            generation = self.play_generation
+            generation = self.cancel_playback_work()
+            # Stop the old bus before waiting for SQLite. Otherwise its EOS or
+            # expiry recovery can supersede the new request during that wait.
+            if self.playback_open:
+                self.player.stop()
 
             def resolved(progress):
                 if generation == self.play_generation:
@@ -1874,6 +1881,43 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             self.navigation.push(self.player.page)
 
+    def cancel_playback_work(self):
+        self.play_generation += 1
+        self.play_cancel.set()
+        for future in (self.play_pending, self.caption_pending):
+            if future is not None:
+                future.cancel()
+        self.play_pending = self.caption_pending = None
+        return self.play_generation
+
+    def load_captions(self, urls):
+        cancel = self.play_cancel
+
+        def fetch():
+            with request_scope(cancel):
+                for url in urls[:2]:
+                    check_cancelled()
+                    try:
+                        data = self.client.fetch_captions(url)
+                        check_cancelled()
+                        return parse_captions(data)
+                    except BBCError, SubtitleError:
+                        continue
+            return None
+
+        def attach(timeline):
+            if not cancel.is_set() and self.player.active:
+                self.caption_pending = None
+                self.player.captions = timeline
+                self.player.captions_loading = False
+                requested = self.player.engine.attach_captions(timeline)
+                if requested and timeline is None:
+                    self.toast("Couldn’t load programme captions.")
+
+        self.caption_pending = self.submit(
+            fetch, attach, lambda _message: attach(None), executor=self.caption_work
+        )
+
     def resolve_playback(
         self,
         title,
@@ -1888,27 +1932,22 @@ class MainWindow(Adw.ApplicationWindow):
         standard_after_uhd_failure=False,
         foreground=True,
     ):
-        self.play_generation += 1
-        generation = self.play_generation
+        generation = self.cancel_playback_work()
+        self.play_cancel = cancel = Event()
 
         def fetch():
-            if item and item.uhd and not standard_after_uhd_failure:
-                try:
-                    self.identity_startup.result(timeout=2)
-                except BBCError, CancelledError, TimeoutError:
-                    # The standard route remains usable if the keyring is unavailable.
-                    pass
-            result = resolve()
-            subtitle = None
-            for url in result.subtitles[:2]:
-                try:
-                    subtitle = parse_captions(self.client.fetch_manifest(url))
-                    break
-                except BBCError, SubtitleError:
-                    continue
-            return result, subtitle
+            with request_scope(cancel):
+                if item and item.uhd and not standard_after_uhd_failure:
+                    # Wait at most two seconds for the keyring, interruptibly.
+                    for _ in range(20):
+                        if self.identity_startup.done() or cancel.wait(0.1):
+                            break
+                check_cancelled()
+                return resolve()
 
         def retry(*_args, expired_stream=None, start_at=None, paused=paused):
+            if generation != self.play_generation:
+                return
             if start_at is None:
                 start_at = start
             route = resolve
@@ -1932,9 +1971,9 @@ class MainWindow(Adw.ApplicationWindow):
                 standard_after_uhd_failure=standard_after_uhd_failure,
             )
 
-        def play(result):
+        def play(playback):
             if generation == self.play_generation:
-                playback, subtitle = result
+                self.play_pending = None
                 standard_fallback = None
                 if (
                     item
@@ -1957,13 +1996,15 @@ class MainWindow(Adw.ApplicationWindow):
                     )
                 self.player.play_streams(
                     playback,
-                    subtitle,
+                    None,
                     start,
                     retry,
                     paused=paused,
                     refresh_expired=refresh_expired,
                     standard_fallback=standard_fallback,
                 )
+                if playback.subtitles and not cancel.is_set() and self.player.active:
+                    self.load_captions(playback.subtitles)
 
         def failed(message):
             if generation == self.play_generation:
@@ -1985,10 +2026,12 @@ class MainWindow(Adw.ApplicationWindow):
                 or self.navigation.get_visible_page_tag() == "history"
             ):
                 self.refresh_continue()
-        self.submit(fetch, play, failed, denied=denied)
+        self.play_pending = self.submit(
+            fetch, play, failed, denied=denied, executor=self.playback_work
+        )
 
     def stop_playback(self, *_args):
-        self.play_generation += 1
+        self.cancel_playback_work()
         self.playback_open = False
         self.player.stop()
         self.refresh_background_playback()
@@ -2260,6 +2303,9 @@ class MainWindow(Adw.ApplicationWindow):
             self.identity_picker.cancel()
         self.work.shutdown(wait=False, cancel_futures=True)
         self.search_work.shutdown(wait=False, cancel_futures=True)
+        self.cancel_playback_work()
+        self.playback_work.shutdown(wait=False, cancel_futures=True)
+        self.caption_work.shutdown(wait=False, cancel_futures=True)
         self.images.shutdown(wait=False, cancel_futures=True)
         self.artwork_requests.clear()
         self.storage.shutdown(wait=False)

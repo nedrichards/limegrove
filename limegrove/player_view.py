@@ -320,6 +320,7 @@ class PlayerView:
         self._uhd_fallback = playback.uhd_fallback
         self.candidates = playback.streams[:3]
         self.captions = subtitle
+        self.captions_loading = bool(playback.subtitles and subtitle is None)
         self.stream_start = start
         self.media_controls.new_track()
         self._play_next_candidate(paused=paused)
@@ -351,6 +352,8 @@ class PlayerView:
             except PlaybackError as error:
                 error_message = str(error)
             else:
+                if self.stream is candidate and self.captions_loading:
+                    self.engine.expect_captions()
                 if (
                     self.stream is candidate
                     and self.window.navigation.get_visible_page() is self.page
